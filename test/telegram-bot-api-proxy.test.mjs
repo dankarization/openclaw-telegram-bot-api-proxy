@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { mkdtemp, mkdir, open, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const PROXY_ENTRYPOINT = new URL("../src/telegram-bot-api-proxy.mjs", import.meta.url);
@@ -140,7 +141,7 @@ async function waitForOutput(output, expected) {
 async function runProxyWithInvalidSeed(seed) {
   const port = await reservePort();
   const output = { value: "" };
-  const child = spawn(process.execPath, [PROXY_ENTRYPOINT.pathname], {
+  const child = spawn(process.execPath, [fileURLToPath(PROXY_ENTRYPOINT)], {
     env: {
       ...process.env,
       LISTEN_HOST: "127.0.0.1",
@@ -166,7 +167,7 @@ async function startHarness(t, options) {
   const cloud = await startUpstream("cloud", options.cloud, upstreamOptions);
   const port = await reservePort();
   const output = { value: "" };
-  const child = spawn(process.execPath, [PROXY_ENTRYPOINT.pathname], {
+  const child = spawn(process.execPath, [fileURLToPath(PROXY_ENTRYPOINT)], {
     env: {
       ...process.env,
       LISTEN_HOST: "127.0.0.1",
@@ -510,7 +511,7 @@ test("large local getFile uses the long download window instead of the fast fall
     harness.cloud.requests.filter((request) => request.method === "getFile").length,
     0,
   );
-  await waitForOutput(harness.output, "timeoutMode=download-window");
+  await waitForOutput(harness.output, "method=getFile target=local status=200 timeoutMode=download-window");
   assert.match(
     harness.output.value,
     /method=getFile target=local status=200 timeoutMode=download-window/u,
@@ -555,6 +556,153 @@ test("downstream disconnect cancels a long local-only getFile native request", a
       200,
     )),
   ]);
+});
+
+test("getFile transient service errors retry locally with correlated attempt outcomes", async (t) => {
+  const token = "710110:transient-status-secret-1234567890";
+  const fileId = "private-transient-file";
+  let attempts = 0;
+  const harness = await startHarness(t, {
+    env: { LOCAL_GETFILE_DOWNLOAD_TIMEOUT_MS: "1000" },
+    local: (request) => {
+      const health = healthyGetMe(request);
+      if (health) return health;
+      if (request.method !== "getFile") return null;
+      attempts += 1;
+      return attempts < 3
+        ? json(503, { ok: false, error_code: 503, description: `private ${token} ${fileId}` })
+        : json(200, { ok: true, result: { file_path: "/container-data/private-result.bin" } });
+    },
+    cloud: () => json(500, { ok: false, description: "cloud must not be called" }),
+  });
+  await getFile(harness.proxyRoot, token, fileId);
+  await waitForOutput(harness.output, "action=request-finish outcome=success");
+  assert.equal(attempts, 3);
+  assert.equal(harness.cloud.requests.length, 0);
+  const events = harness.output.value.split("\n").filter((line) => line.includes("requestId="));
+  const requestIds = new Set(events.map((line) => line.match(/requestId=([\w-]+)/u)[1]));
+  assert.equal(requestIds.size, 1);
+  assert.equal(events.filter((line) => line.includes("action=attempt-finish")).length, 3);
+  assert.match(events.join("\n"), /attempt=1 outcome=http-error status=503 durationMs=\d+ telegramErrorCode=503/u);
+  assert.match(events.join("\n"), /localAttempts=3 cloudAttempts=0/u);
+  assert.doesNotMatch(harness.output.value, /transient-status-secret|private-transient-file|private-result/u);
+});
+
+test("persistent getFile 503 stops at the attempt limit without cloud access", async (t) => {
+  let attempts = 0;
+  const harness = await startHarness(t, {
+    env: { LOCAL_GETFILE_DOWNLOAD_TIMEOUT_MS: "1000" },
+    local: (request) => {
+      const health = healthyGetMe(request);
+      if (health) return health;
+      if (request.method !== "getFile") return null;
+      attempts += 1;
+      return json(503, { ok: false, error_code: 503 });
+    },
+    cloud: () => json(500, { ok: false }),
+  });
+  const result = await rawGetFile(harness.proxyRoot, "710111:attempt-limit-secret-1234567890", "unknown-file");
+  assert.equal(result.status, 503);
+  assert.equal(attempts, 3);
+  assert.equal(harness.cloud.requests.length, 0);
+  await waitForOutput(harness.output, "action=request-finish outcome=http-error");
+  assert.match(harness.output.value, /localAttempts=3 cloudAttempts=0/u);
+});
+
+test("transient getFile status retry cannot extend the shared download deadline", async (t) => {
+  let attempts = 0;
+  const harness = await startHarness(t, {
+    env: {
+      LOCAL_GETFILE_DOWNLOAD_TIMEOUT_MS: "300",
+      LOCAL_GETFILE_RETRY_BASE_MS: "200",
+    },
+    local: (request) => {
+      const health = healthyGetMe(request);
+      if (health) return health;
+      if (request.method !== "getFile") return null;
+      attempts += 1;
+      return json(503, { ok: false, error_code: 503 });
+    },
+    cloud: () => json(500, { ok: false }),
+  });
+  const result = await rawGetFile(harness.proxyRoot, "710112:deadline-secret-1234567890", "unknown-file");
+  assert.equal(result.status, 503);
+  assert.equal(attempts, 2, "the next 400ms retry delay does not fit the remaining deadline");
+  assert.equal(harness.cloud.requests.length, 0);
+});
+
+test("getFile 429 is preserved without an added retry and exposes only safe diagnostics", async (t) => {
+  const rateLimit = { ok: false, error_code: 429, description: "Too Many Requests: retry after 30", parameters: { retry_after: 30 } };
+  const harness = await startHarness(t, {
+    local: (request) => healthyGetMe(request) || (request.method === "getFile" ? json(429, rateLimit) : null),
+    cloud: () => json(500, { ok: false }),
+  });
+  assert.deepEqual(await rawGetFile(harness.proxyRoot, "710113:rate-limit-secret-1234567890", "file"), { status: 429, payload: rateLimit });
+  assert.equal(harness.local.requests.filter((request) => request.method === "getFile").length, 1);
+  assert.equal(harness.cloud.requests.length, 0);
+  await waitForOutput(harness.output, "telegramError=rate-limited retryAfterSeconds=30");
+});
+
+test("client abort of fallback-eligible getFile is not retried, sent to cloud or counted as backend failure", async (t) => {
+  const token = "710114:client-cancel-secret-1234567890";
+  const fileId = "cancel-small-file";
+  let started;
+  const received = new Promise((resolve) => { started = resolve; });
+  const harness = await startHarness(t, {
+    env: { LOCAL_GETFILE_UPSTREAM_TIMEOUT_MS: "1000" },
+    local: (request) => {
+      const health = healthyGetMe(request);
+      if (health) return health;
+      if (request.method === "getUpdates") return json(200, {
+        ok: true,
+        result: [{ update_id: 1, message: { document: { file_id: fileId, file_size: 1024 } } }],
+      });
+      if (request.method === "getFile") {
+        started();
+        return delayed(200, json(200, { ok: true, result: { file_path: "/container-data/cancel.bin" } }));
+      }
+      return null;
+    },
+    cloud: () => json(500, { ok: false }),
+  });
+  await getUpdates(harness.proxyRoot, token, 0);
+  const downstream = http.get(`${harness.proxyRoot}/bot${token}/getFile?file_id=${fileId}`);
+  downstream.on("error", () => {});
+  await received;
+  downstream.destroy();
+  await waitForOutput(harness.output, "action=request-finish outcome=client-abort status=client-closed");
+  assert.equal(harness.local.requests.filter((request) => request.method === "getFile").length, 1);
+  assert.equal(harness.cloud.requests.length, 0);
+  assert.match(harness.output.value, /action=attempt-finish attempt=1 outcome=client-abort/u);
+  assert.doesNotMatch(harness.output.value, /action=retry|local=down|client-cancel-secret|cancel-small-file/u);
+});
+
+test("client abort during retry backoff after HTTP 502 does not degrade health or fall back", async (t) => {
+  const token = "710115:cancel-after-502-secret-1234567890";
+  const fileId = "cancel-after-status-file";
+  const harness = await startHarness(t, {
+    env: { LOCAL_GETFILE_RETRY_BASE_MS: "5000" },
+    local: (request) => {
+      const health = healthyGetMe(request);
+      if (health) return health;
+      if (request.method === "getUpdates") return json(200, {
+        ok: true,
+        result: [{ update_id: 1, message: { document: { file_id: fileId, file_size: 1024 } } }],
+      });
+      return request.method === "getFile" ? json(502, { ok: false, error_code: 502 }) : null;
+    },
+    cloud: () => json(500, { ok: false }),
+  });
+  await getUpdates(harness.proxyRoot, token, 0);
+  const downstream = http.get(`${harness.proxyRoot}/bot${token}/getFile?file_id=${fileId}`);
+  downstream.on("error", () => {});
+  await waitForOutput(harness.output, "status=502 waitMs=5000");
+  downstream.destroy();
+  await waitForOutput(harness.output, "action=request-finish outcome=client-abort status=client-closed");
+  assert.equal(harness.local.requests.filter((request) => request.method === "getFile").length, 1);
+  assert.equal(harness.cloud.requests.length, 0);
+  assert.match(harness.output.value, /action=attempt-finish attempt=1 outcome=http-error status=502/u);
+  assert.doesNotMatch(harness.output.value, /local=down|action=attempt-start attempt=2|cancel-after-502-secret|cancel-after-status-file/u);
 });
 
 test("blocked getFile fallback preserves local authentication responses", async (t) => {

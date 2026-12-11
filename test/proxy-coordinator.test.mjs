@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
 import test from "node:test";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { canonicalMethodName } from "../src/request-parsing.mjs";
 
@@ -107,7 +107,7 @@ async function startHarness(t, localHandler, env = {}) {
   ));
   const port = await reservePort();
   const output = { value: "" };
-  const child = spawn(process.execPath, [PROXY_ENTRYPOINT.pathname], {
+  const child = spawn(process.execPath, [fileURLToPath(PROXY_ENTRYPOINT)], {
     env: {
       ...process.env,
       BUFFER_LIMIT_BYTES: String(8 * 1024 * 1024),
