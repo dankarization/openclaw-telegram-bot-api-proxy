@@ -4,6 +4,7 @@ import { URL } from "node:url";
 
 import { createFallbackPolicy } from "./fallback-policy.mjs";
 import { createFileRouter } from "./file-routing.mjs";
+import { createGetFileTrace, isTransientGetFileStatus } from "./getfile-diagnostics.mjs";
 import { LocalFileDownloads } from "./local-file-downloads.mjs";
 import { PerBotPollCoordinator } from "./per-bot-poll-coordinator.mjs";
 import {
@@ -154,13 +155,24 @@ const pollCoordinator = new PerBotPollCoordinator({
   },
 });
 const {
-  forwardBuffered,
+  forwardBuffered: forwardBufferedRaw,
   forwardStreaming,
   probeUpstream,
 } = createUpstreamClient({
   hooks: runtimeHooks,
   upstreamTimeoutMs,
 });
+function forwardBuffered(req, root, body, reqUrl = req.url, options = {}) {
+  const run = () => forwardBufferedRaw(req, root, body, reqUrl, options);
+  return options.getFileTrace
+    ? options.getFileTrace.attempt({
+      target: options.target,
+      signal: options.signal,
+      timeoutMs: options.timeoutMs ?? upstreamTimeoutMs,
+      timeoutMode: options.timeoutMode ?? "upstream-window",
+    }, run)
+    : run();
+}
 const fileRouter = createFileRouter({
   cloudFileFallbackMaxBytes,
   fileInfoCacheTtlMs,
@@ -481,7 +493,17 @@ async function forwardLocalBuffered(req, method, token, body, options = {}) {
           target: "local",
           timeoutMs,
           nativeHttp: useDownloadWindow,
+          getFileTrace: options.getFileTrace,
+          timeoutMode: useDownloadWindow ? "download-window" : "fallback-window",
         });
+        const waitMs = getFileRetryDelayMs(attempt);
+        if (isTransientGetFileStatus(upstream.statusCode)
+          && attempt < localGetFileMaxAttempts
+          && (downloadDeadline == null || runtimeHooks.now() + waitMs < downloadDeadline)) {
+          log(`method=getFile target=local action=retry attempt=${attempt} status=${upstream.statusCode} waitMs=${waitMs} ${options.getFileTrace?.fields() ?? ""}`);
+          await sleep(waitMs, options.signal);
+          continue;
+        }
         if (upstream.statusCode < 500) markLocalHealthy();
         return {
           upstream,
@@ -493,6 +515,7 @@ async function forwardLocalBuffered(req, method, token, body, options = {}) {
           timeoutMode: useDownloadWindow ? "download-window" : "fallback-window",
         };
       } catch (error) {
+        if (options.signal?.aborted) throw options.signal.reason ?? error;
         if (!isClearlyLocalUnavailable(error) || attempt >= localGetFileMaxAttempts) {
           throw error;
         }
@@ -500,7 +523,7 @@ async function forwardLocalBuffered(req, method, token, body, options = {}) {
         if (downloadDeadline != null && runtimeHooks.now() + waitMs >= downloadDeadline) {
           throw error;
         }
-        log(`method=getFile target=local action=retry attempt=${attempt} timeoutMode=${useDownloadWindow ? "download-window" : "fallback-window"} ${errorLogFields(error)} waitMs=${waitMs}`);
+        log(`method=getFile target=local action=retry attempt=${attempt} timeoutMode=${useDownloadWindow ? "download-window" : "fallback-window"} ${errorLogFields(error)} waitMs=${waitMs} ${options.getFileTrace?.fields() ?? ""}`);
         await sleep(waitMs, options.signal);
       }
     }
@@ -605,12 +628,13 @@ async function handleBuffered(req, res, method, token, startedAt, options = {}) 
   const signal = options.signal;
   const body = options.body ?? await readRequestBody(req);
   const pathname = new URL(req.url || "/", "http://proxy.local").pathname;
-  const localIsHealthy = await checkLocalHealth(token, signal);
   const baseCloudFallback = cloudFallbackPolicy(method, token, pathname, req);
   const cloudFallback = method === "getFile" && baseCloudFallback.allowed
     ? fileRouter.cloudGetFileFallbackDecision(token, requestFileId(req, body))
     : baseCloudFallback;
   const cloudFallbackAllowed = cloudFallback.allowed;
+  options.getFileTrace?.start(requestFileId(req, body), cloudFallback);
+  const localIsHealthy = await checkLocalHealth(token, signal);
   if (
     method !== "getUpdates"
     && method !== "getFile"
@@ -635,6 +659,7 @@ async function handleBuffered(req, res, method, token, startedAt, options = {}) 
     const localAttempt = await forwardLocalBuffered(req, method, token, body, {
       signal,
       getFileUseDownloadWindow: method === "getFile" && !cloudFallbackAllowed,
+      getFileTrace: options.getFileTrace,
     });
     const localReq = localAttempt.req;
     const localBody = localAttempt.body;
@@ -680,6 +705,7 @@ async function handleBuffered(req, res, method, token, startedAt, options = {}) 
         method,
         signal,
         target: "cloud",
+        getFileTrace: options.getFileTrace,
       });
       const cloudProcessed = processGetFileResult(method, token, cloudRaw, "cloud");
       const cloudResult = guardedCloudGetUpdates(localReq, method, token, localBody, cloudProcessed);
@@ -705,6 +731,7 @@ async function handleBuffered(req, res, method, token, startedAt, options = {}) 
         method,
         signal,
         target: "cloud",
+        getFileTrace: options.getFileTrace,
       });
       const cloudProcessed = processGetFileResult(method, token, cloudRaw, "cloud");
       const cloudResult = guardedCloudGetUpdates(localReq, method, token, localBody, cloudProcessed);
@@ -753,6 +780,7 @@ async function handleBuffered(req, res, method, token, startedAt, options = {}) 
     writeBufferedResponse(res, local);
     log(`method=${method} target=local status=${local.statusCode}${localAttempt.attempts > 1 ? ` attempts=${localAttempt.attempts}` : ""}${localAttempt.timeoutMode ? ` timeoutMode=${localAttempt.timeoutMode}` : ""}${localAttempt.timeoutCapped ? ` timeoutCapped=${localAttempt.timeout}` : ""}${localAttempt.translatedOffset ? " translatedOffset=yes" : ""}${localGuard.dropped ? ` dropped=${localGuard.dropped} floor=${localGuard.floor ?? "none"}` : ""}${localGuard.translated ? " translatedLocal=yes" : ""}${localGuard.bridged ? " bridgedLocal=yes" : ""} ms=${Date.now() - startedAt}`);
   } catch (error) {
+    if (method === "getFile" && signal?.aborted) throw signal.reason ?? error;
     if (cloudFallbackAllowed && isClearlyLocalUnavailable(error)) {
       markLocalUnhealthy(errorReason(error));
       const fallbackRequest = applyGetUpdatesTimeoutCap(req, method, body, localGetUpdatesTimeoutSeconds);
@@ -771,6 +799,7 @@ async function handleBuffered(req, res, method, token, startedAt, options = {}) 
         method,
         signal,
         target: "cloud",
+        getFileTrace: options.getFileTrace,
       });
       const cloudProcessed = processGetFileResult(method, token, cloudRaw, "cloud");
       const cloudResult = guardedCloudGetUpdates(fallbackRequest.req, method, token, fallbackRequest.body, cloudProcessed);
@@ -858,6 +887,10 @@ const server = http.createServer(async (req, res) => {
   const route = telegramRouteFromPath(pathname);
   const method = route.method;
   const token = route.token;
+  const getFileTrace = method === "getFile"
+    ? createGetFileTrace({ token, log, now: runtimeHooks.now, startedAt })
+    : null;
+  let getFileOutcome;
   const clientController = new AbortController();
   const abortClient = () => {
     if (!clientController.signal.aborted) {
@@ -916,6 +949,7 @@ const server = http.createServer(async (req, res) => {
     } else if (canBufferRequest(req, bufferLimitBytes)) {
       await handleBuffered(req, res, method, token, startedAt, {
         signal: clientController.signal,
+        getFileTrace,
       });
     } else {
       await handleStreaming(req, res, method, token, startedAt, {
@@ -923,6 +957,11 @@ const server = http.createServer(async (req, res) => {
       });
     }
   } catch (error) {
+    if (getFileTrace && clientController.signal.aborted) {
+      getFileOutcome = "client-abort";
+      return;
+    }
+    if (getFileTrace) getFileOutcome = "upstream-error";
     const queueFull = error?.code === "POLL_QUEUE_FULL";
     const bodyReadTimeout = error?.code === "BODY_READ_TIMEOUT";
     if (queueFull) {
@@ -930,7 +969,7 @@ const server = http.createServer(async (req, res) => {
       log(`method=getUpdates action=poll-queue-rejected status=429`);
     } else if (bodyReadTimeout) {
       log(`method=getUpdates action=body-read-timeout status=408 timeoutMs=${getUpdatesBodyReadTimeoutMs}`);
-    } else {
+    } else if (!getFileTrace) {
       logError(`method=${method} ${errorLogFields(error)}`);
     }
     if (!res.headersSent && !res.destroyed && !res.writableEnded) {
@@ -959,6 +998,10 @@ const server = http.createServer(async (req, res) => {
       res.destroy(error);
     }
   } finally {
+    getFileTrace?.finish(
+      getFileOutcome ?? (clientController.signal.aborted ? "client-abort" : res.statusCode >= 400 ? "http-error" : "success"),
+      clientController.signal.aborted ? "client-closed" : res.statusCode,
+    );
     req.removeListener("aborted", abortClient);
     res.removeListener("close", abortClosedResponse);
   }
