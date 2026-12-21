@@ -2176,3 +2176,32 @@ test("upstream mid-body reset aborts the remote response without a crash or post
   const healthy = await fetch(`${harness.proxyRoot}/bot${remoteToken}/getMe`);
   assert.equal(healthy.status, 200);
 });
+
+test("retrying an uncommitted local batch replays its virtual IDs until the client advances", async (t) => {
+  const token = "787878:retry-bridge-secret-value-1234567890";
+  const offsets = [];
+  const harness = await startHarness(t, {
+    env: { LOCAL_UPDATE_STATE_SEED: "787878:5:1200" },
+    local: (request) => {
+      const health = healthyGetMe(request);
+      if (health) return health;
+      if (request.kind !== "api" || request.method !== "getUpdates") return null;
+      offsets.push(Number(request.offset));
+      return json(200, {
+        ok: true,
+        result: [6, 7, 8].filter(id => id >= Number(request.offset)).map(update_id => ({
+          update_id, message: { date: Math.floor(Date.now() / 1000), text: "uncommitted" },
+        })),
+      });
+    },
+    cloud: (request) => healthyGetMe(request),
+  });
+  const poll = async (offset) => (await getUpdates(harness.proxyRoot, token, offset)).map(u => u.update_id);
+  assert.deepEqual(await poll(1201), [1201, 1202, 1203]);
+  // The first response reached the client but the local database write failed.
+  assert.deepEqual(await poll(1201), [1201, 1202, 1203]);
+  assert.deepEqual(await poll(1202), [1202, 1203]);
+  assert.deepEqual(await poll(1204), []);
+  assert.deepEqual(await poll(1201), []);
+  assert.deepEqual(offsets, [6, 6, 7, 9, 9]);
+});
