@@ -6,6 +6,7 @@ import {
   canonicalMethodName,
   exactSafeNonNegativeInteger,
   numericOffset,
+  requestLimitValue,
   requestOffsetFloor,
   requestOffsetValue,
   requestWithUrl,
@@ -234,7 +235,10 @@ class LegacyUpdateBridge {
       this.#unconfirmedCloudUpdates.delete(botId);
       return null;
     }
-    return this.#jsonResponse({ statusCode: 200, headers: {} }, { ok: true, result });
+    // Telegram этот запрос не увидит, поэтому limit соблюдаем сами; остаток ждёт следующего запроса.
+    const limit = requestLimitValue(req, body);
+    const page = limit > 0 ? result.slice(0, limit) : result;
+    return this.#jsonResponse({ statusCode: 200, headers: {} }, { ok: true, result: page });
   }
 
   localRequestForGetUpdates(req, method, token, body) {
