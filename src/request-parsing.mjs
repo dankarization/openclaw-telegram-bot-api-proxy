@@ -25,6 +25,10 @@ export function parseRoute(reqUrl) {
   } catch {
     return { method: "unknown", token: "", error: "Malformed percent-encoding in Telegram Bot API path" };
   }
+  // new URL и nginx сворачивают «..» и «\», и запрос ушёл бы не в тот метод, который мы проверили.
+  if (/\\|(?:^|\/)\.{1,2}(?:\/|$)/u.test(path)) {
+    return { method: "unknown", token: "", error: "Dot segments and backslashes are not allowed in Telegram Bot API paths" };
+  }
   const file = path.match(/^\/file\/bot([^/]+)(?:\/(.*))?$/su);
   if (file) return { method: "file", token: file[1], filePath: file[2] ?? "" };
   const [, token = "", rest = ""] = path.match(/^\/bot([^/]+)(?:\/(.*))?$/su) ?? [];

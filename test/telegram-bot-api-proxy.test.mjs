@@ -1803,7 +1803,7 @@ test("raw encoded traversal/malformed paths cannot reuse a local grant; absent o
     return res.statusCode;
   }
   const prefix = `/file/bot${remoteToken}/`;
-  assert.equal(await rawStatus(`${prefix}${encodeURIComponent(root)}/nested/%2e%2e/good.bin`), 404);
+  assert.equal(await rawStatus(`${prefix}${encodeURIComponent(root)}/nested/%2e%2e/good.bin`), 400);
   assert.equal(await rawStatus(`${prefix}${encodeURIComponent(root)}/%00good.bin`), 404);
   assert.equal(await rawStatus(`${prefix}%zz`), 400);
   assert.equal(await rawStatus(`${prefix}${encodeURIComponent(root)}%252Fgood.bin`), 404);
@@ -1946,4 +1946,30 @@ test("retrying an uncommitted local batch replays its virtual IDs until the clie
   assert.deepEqual(await poll(1204), []);
   assert.deepEqual(await poll(1201), []);
   assert.deepEqual(offsets, [6, 6, 7, 9, 9]);
+});
+
+test("a disguised path cannot reach another method", async (t) => {
+  const token = "300013:disguised-path-secret-1234567890";
+  const harness = await startHarness(t, {
+    env: { ENABLE_CLOUD_GETUPDATES_FALLBACK: "1" },
+    local: () => json(503, { ok: false }),
+    cloud: () => json(200, { ok: true, result: true }),
+  });
+  const { hostname, port } = new URL(harness.proxyRoot);
+  // fetch сам свернул бы такой путь, поэтому отправляем его как есть.
+  for (const rawPath of [
+    `/bot${token}/sendMessage/../setWebhook?url=https://example.test`,
+    `/bot${token}/sendMessage/%2e%2e/setWebhook`,
+    `/bot${token}/sendMessage%2F..%2FsetWebhook`,
+    `/bot${token}/sendMessage\\..\\setWebhook`,
+    `/bot${token}/sendMessage/../getUpdates`,
+    `/file/bot${token}/documents/../../../bot${token}/setWebhook`,
+  ]) {
+    const [response] = await once(http.get({ hostname, port, path: rawPath }), "response");
+    response.resume();
+    await once(response, "end");
+    assert.equal(response.statusCode, 400, rawPath);
+  }
+  assert.equal(harness.cloud.requests.length, 0);
+  assert.equal(harness.local.requests.length, 0);
 });
