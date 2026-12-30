@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fsModule from "node:fs";
 
 import {
@@ -5,6 +6,7 @@ import {
   canonicalMethodName,
   exactSafeNonNegativeInteger,
   numericOffset,
+  requestLimitValue,
   requestOffsetFloor,
   requestOffsetValue,
   requestWithUrl,
@@ -17,16 +19,15 @@ const DEFAULT_CONFIG = Object.freeze({
   localUpdateStateSeed: "",
 });
 
-// Поля Message, которые OpenClaw уже умеет представить как текст либо медиа.
-const OPENCLAW_READABLE_MESSAGE_FIELDS = new Set([
-  "text", "caption", "rich_message", "photo", "audio", "document", "video",
-  "animation", "voice", "video_note", "sticker", "location", "contact", "venue",
-]);
+// Содержимое от людей, которое OpenClaw пока не показывает: вместо него агент получит
+// текстовую пометку. Служебные события (темы, участники, закрепления) текста не получают.
+const UNREADABLE_CONTENT_FIELDS = [
+  "checklist", "game", "giveaway", "giveaway_winners", "invoice", "paid_media", "story", "widget",
+];
 
-// Служебные поля Message; оставшиеся ключи — содержательный тип, который нельзя
-// молча потерять только потому, что текущая версия OpenClaw его ещё не рендерит.
+// Обычные поля Message: в журнал формы update попадают только остальные ключи.
 const TELEGRAM_MESSAGE_ENVELOPE_FIELDS = new Set([
-  "message_id", "message_thread_id", "from", "sender_chat", "sender_business_bot",
+  "message_id", "message_thread_id", "is_topic_message", "from", "sender_chat", "sender_business_bot",
   "date", "chat", "business_connection_id", "is_from_offline", "reply_to_message",
   "external_reply", "quote", "reply_to_story", "via_bot", "edit_date",
   "has_protected_content", "is_automatic_forward", "forward_origin", "forward_date",
@@ -37,6 +38,11 @@ const TELEGRAM_MESSAGE_ENVELOPE_FIELDS = new Set([
 
 export function botIdFromToken(token) {
   return String(token || "").split(":", 1)[0] || "";
+}
+
+// Отпечаток полного токена: ID бота публичный и прав не даёт, а сам секрет здесь не храним.
+function tokenDigest(token) {
+  return createHash("sha256").update(String(token || "")).digest("hex");
 }
 
 export function createLegacyUpdateBridge(options = {}) {
@@ -52,6 +58,8 @@ class LegacyUpdateBridge {
   #localUpdateStateByBotId = new Map();
   // The mapping high-water tracks issued IDs. Only the consumer can acknowledge them.
   #confirmedLocalFloorByBotId = new Map();
+  // Последняя пачка из cloud с виртуальными ID, пока клиент её не подтвердил.
+  #unconfirmedCloudUpdates = new Map();
   #observedInboundUpdateShapes = new Set();
   #seededLocalUpdateStateCount;
 
@@ -214,6 +222,25 @@ class LegacyUpdateBridge {
     };
   }
 
+  // Cloud cursor сдвигается сразу после ответа, поэтому потерянный ответ повторяем сами.
+  replayCloudUpdates(req, token, body) {
+    const botId = botIdFromToken(token);
+    const saved = this.#unconfirmedCloudUpdates.get(botId);
+    // Повтор уходит без обращения к Telegram, поэтому токен сверяем сами. Чужой запрос идёт
+    // дальше обычным путём, получает отказ от Telegram и не трогает сохранённую пачку.
+    if (!saved || saved.owner !== tokenDigest(token)) return null;
+    const offset = requestOffsetValue(req, body) ?? 0;
+    const result = saved.updates.filter((update) => update.update_id >= offset);
+    if (result.length === 0) {
+      this.#unconfirmedCloudUpdates.delete(botId);
+      return null;
+    }
+    // Telegram этот запрос не увидит, поэтому limit соблюдаем сами; остаток ждёт следующего запроса.
+    const limit = requestLimitValue(req, body);
+    const page = limit > 0 ? result.slice(0, limit) : result;
+    return this.#jsonResponse({ statusCode: 200, headers: {} }, { ok: true, result: page });
+  }
+
   localRequestForGetUpdates(req, method, token, body) {
     if (canonicalMethodName(method) !== "getUpdates") {
       return { req: requestWithUrl(req, req.url), body, translated: false };
@@ -287,19 +314,12 @@ class LegacyUpdateBridge {
     }
 
     const message = normalized.message;
-    if (message && typeof message === "object" && !Array.isArray(message)) {
-      const contentFields = Object.keys(message)
-        .filter((key) => !TELEGRAM_MESSAGE_ENVELOPE_FIELDS.has(key))
-        .filter((key) => !OPENCLAW_READABLE_MESSAGE_FIELDS.has(key));
-      const hasReadableContent = Object.keys(message)
-        .some((key) => OPENCLAW_READABLE_MESSAGE_FIELDS.has(key));
-      if (!hasReadableContent && contentFields.length > 0) {
+    if (message && !message.text && !message.caption) {
+      const unreadable = UNREADABLE_CONTENT_FIELDS.filter((key) => message[key]);
+      if (unreadable.length > 0) {
         normalized = {
           ...normalized,
-          message: {
-            ...message,
-            text: `[Telegram content received: ${contentFields.sort().join(", ")}]`,
-          },
+          message: { ...message, text: `[Telegram content received: ${unreadable.join(", ")}]` },
         };
       }
     }
@@ -388,6 +408,7 @@ class LegacyUpdateBridge {
           filterStaleUpdates: true,
         });
         this.#logger(`method=getUpdates target=cloud action=virtualized-update-id count=${result.length} dropped=${payload.result.length - result.length} cloudFloor=${nextCloudFloor} virtualFloor=${nextVirtualFloor}`);
+        this.#unconfirmedCloudUpdates.set(botId, { owner: tokenDigest(token), updates: result });
         return {
           upstream: this.#jsonResponse(upstream, { ...payload, result }),
           dropped: payload.result.length - result.length,
@@ -465,6 +486,7 @@ class LegacyUpdateBridge {
         this.#logger(`method=getUpdates target=cloud action=virtualized-update-id count=${result.length} dropped=${payload.result.length - result.length} cloudFloor=${nextCloudFloor} virtualFloor=${nextVirtualFloor}`);
       }
 
+      this.#unconfirmedCloudUpdates.set(botId, { owner: tokenDigest(token), updates: result });
       return {
         upstream: this.#jsonResponse(upstream, { ...payload, result }),
         dropped: payload.result.length - result.length,

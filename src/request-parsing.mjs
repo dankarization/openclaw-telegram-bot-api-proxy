@@ -122,28 +122,33 @@ export function exactSafeNonNegativeInteger(value) {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
-export function requestOffsetValue(req, body) {
+// Значение из query важнее значения из тела.
+function requestNumber(req, body, name) {
   const url = new URL(req.url || "/", "http://proxy.local");
-  const queryOffset = numericOffset(url.searchParams.get("offset"));
-  if (queryOffset != null) return queryOffset;
+  const fromQuery = numericOffset(url.searchParams.get(name));
+  if (fromQuery != null) return fromQuery;
 
   if (!body?.length) return null;
   const type = String(req.headers["content-type"] || "").toLowerCase();
   try {
     if (type.includes("application/json")) {
-      const payload = JSON.parse(body.toString("utf8"));
-      const jsonOffset = numericOffset(payload?.offset);
-      return jsonOffset;
+      return numericOffset(JSON.parse(body.toString("utf8"))?.[name]);
     }
     if (type.includes("x-www-form-urlencoded")) {
-      const form = new URLSearchParams(body.toString("utf8"));
-      const formOffset = numericOffset(form.get("offset"));
-      return formOffset;
+      return numericOffset(new URLSearchParams(body.toString("utf8")).get(name));
     }
   } catch {
     return null;
   }
   return null;
+}
+
+export function requestOffsetValue(req, body) {
+  return requestNumber(req, body, "offset");
+}
+
+export function requestLimitValue(req, body) {
+  return requestNumber(req, body, "limit");
 }
 
 export function requestOffsetFloor(req, body) {
@@ -245,25 +250,7 @@ export function bodyWithOffsetAndTimeout(req, body, offset, timeoutValue) {
 }
 
 export function requestTimeoutValue(req, body) {
-  const url = new URL(req.url || "/", "http://proxy.local");
-  const queryTimeout = numericOffset(url.searchParams.get("timeout"));
-  if (queryTimeout != null) return queryTimeout;
-
-  if (!body?.length) return null;
-  const type = String(req.headers["content-type"] || "").toLowerCase();
-  try {
-    if (type.includes("application/json")) {
-      const payload = JSON.parse(body.toString("utf8"));
-      return numericOffset(payload?.timeout);
-    }
-    if (type.includes("x-www-form-urlencoded")) {
-      const form = new URLSearchParams(body.toString("utf8"));
-      return numericOffset(form.get("timeout"));
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  return requestNumber(req, body, "timeout");
 }
 
 export function requestWithUrl(req, reqUrl) {
@@ -280,14 +267,15 @@ export function applyGetUpdatesTimeoutCap(req, method, body, timeoutCapSeconds) 
     return { req, body, capped: false, timeout: null };
   }
   const currentTimeout = requestTimeoutValue(req, body);
-  if (currentTimeout != null && currentTimeout <= timeoutCapSeconds) {
+  // Без timeout Telegram отвечает сразу, поэтому добавлять его нельзя.
+  if (currentTimeout == null || currentTimeout <= timeoutCapSeconds) {
     return { req, body, capped: false, timeout: currentTimeout };
   }
   const updated = bodyWithTimeout(req, body, timeoutCapSeconds);
   return {
     req: requestWithUrl(req, updated.reqUrl),
     body: updated.body,
-    capped: currentTimeout !== timeoutCapSeconds,
+    capped: true,
     timeout: timeoutCapSeconds,
   };
 }

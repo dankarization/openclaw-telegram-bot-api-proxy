@@ -15,7 +15,6 @@ const localAdminMethods = new Set([
 const safeCloudFallbackMethods = new Set([
   ...localAdminMethods,
   "getFile",
-  "sendMessage",
   "editMessageText",
   "editMessageCaption",
   "editMessageReplyMarkup",
@@ -32,6 +31,9 @@ const safeCloudFallbackMethods = new Set([
   "setMyName",
   "setChatMenuButton",
 ]);
+
+// Повтор этих методов ничего не дублирует, даже если local успел выполнить запрос.
+const repeatableMethod = /^(get|set|edit|delete|answer|pin|unpin)|^sendChatAction$|Draft$/iu;
 
 // Методы владения token/webhook всегда остаются на local upstream.
 const localOnlyMethods = new Set([
@@ -64,6 +66,10 @@ export class FallbackPolicy {
 
   isSafeMethodForStatusFallback(method) {
     return safeCloudFallbackMethods.has(canonicalMethodName(method));
+  }
+
+  isRepeatable(method) {
+    return repeatableMethod.test(method);
   }
 
   shouldRetryCloudAfterLocalStatus(method, statusCode) {

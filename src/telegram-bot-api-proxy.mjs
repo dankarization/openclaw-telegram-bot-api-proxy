@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { writeSync } from "node:fs";
 import http from "node:http";
 import { URL } from "node:url";
 
@@ -258,14 +259,21 @@ function sanitizeLogMessage(message) {
     .replace(/\b(\d{5,}):[A-Za-z0-9_-]{20,}\b/gu, "$1:<hidden-token>");
 }
 
-// Пишем обычный operational log в stdout; systemd складывает его в файл.
-function log(message) {
-  process.stdout.write(`${new Date().toISOString()} ${sanitizeLogMessage(message)}\n`);
+// Полный диск или закрытый поток журнала не должен останавливать proxy.
+function writeLog(fd, message) {
+  try {
+    writeSync(fd, `${new Date().toISOString()} ${sanitizeLogMessage(message)}\n`);
+  } catch {
+    // Строка журнала теряется, следующая запись попробует снова.
+  }
 }
 
-// Ошибки идут в stderr, но systemd unit направляет stderr в тот же proxy log.
+function log(message) {
+  writeLog(1, message);
+}
+
 function logError(message) {
-  process.stderr.write(`${new Date().toISOString()} ${sanitizeLogMessage(message)}\n`);
+  writeLog(2, message);
 }
 
 // Подтверждаем local Bot API, что старые update_id можно пропустить, иначе он будет возвращать их снова.
@@ -370,6 +378,12 @@ function isClearlyLocalUnavailable(error) {
   if (names.some((name) => ["aborterror", "timeouterror"].includes(name))) return true;
   const message = errorChain(error).map((item) => `${item?.message || ""}`).join(" ").toLowerCase();
   return /\b(fetch failed|network request failed|socket hang up|connection reset|connection refused|network is unreachable|host is unreachable|timeout|timed out|aborted)\b/u.test(message);
+}
+
+// Соединение не установлено, значит local точно не выполнил запрос.
+function neverReachedLocal(error) {
+  return errorChain(error).some((item) => item?.syscall === "connect"
+    || ["ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "UND_ERR_CONNECT_TIMEOUT"].includes(item?.code));
 }
 
 function markLocalUnhealthy(reason) {
@@ -627,6 +641,14 @@ function writeGetFileFallbackBlocked(res, policy, localStatus) {
 async function handleBuffered(req, res, method, token, startedAt, options = {}) {
   const signal = options.signal;
   const body = options.body ?? await readRequestBody(req);
+  if (method === "getUpdates") {
+    const replay = updateBridge.replayCloudUpdates(req, token, body);
+    if (replay) {
+      writeBufferedResponse(res, replay);
+      log(`method=getUpdates target=cloud action=replay-unconfirmed ms=${Date.now() - startedAt}`);
+      return;
+    }
+  }
   const pathname = new URL(req.url || "/", "http://proxy.local").pathname;
   const baseCloudFallback = cloudFallbackPolicy(method, token, pathname, req);
   const cloudFallback = method === "getFile" && baseCloudFallback.allowed
@@ -783,6 +805,10 @@ async function handleBuffered(req, res, method, token, startedAt, options = {}) 
     if (method === "getFile" && signal?.aborted) throw signal.reason ?? error;
     if (cloudFallbackAllowed && isClearlyLocalUnavailable(error)) {
       markLocalUnhealthy(errorReason(error));
+      if (!fallbackPolicy.isRepeatable(method) && !neverReachedLocal(error)) {
+        log(`method=${method} target=local action=fallback-blocked fallbackReason=may-be-executed ${errorLogFields(error)} ms=${Date.now() - startedAt}`);
+        throw error;
+      }
       const fallbackRequest = applyGetUpdatesTimeoutCap(req, method, body, localGetUpdatesTimeoutSeconds);
       const cloudRequest = cloudRequestForGetUpdates(
         fallbackRequest.req,

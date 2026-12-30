@@ -119,7 +119,6 @@ test("named safe methods and default non-file methods preserve reasons", () => {
     "getWebhookInfo",
     "deleteWebhook",
     "getFile",
-    "sendMessage",
     "editMessageText",
     "editMessageCaption",
     "editMessageReplyMarkup",
@@ -144,10 +143,9 @@ test("named safe methods and default non-file methods preserve reasons", () => {
     );
   }
 
-  assert.equal(
-    policy.isSafeMethodForStatusFallback("sendDocument"),
-    false,
-  );
+  for (const method of ["sendDocument", "sendMessage"]) {
+    assert.equal(policy.isSafeMethodForStatusFallback(method), false, method);
+  }
   assert.deepEqual(
     policy.cloudFallbackPolicy("sendDocument", "333333:secret"),
     { allowed: true, reason: "default-non-file-method" },

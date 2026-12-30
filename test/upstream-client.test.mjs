@@ -90,6 +90,7 @@ test("buffered client preserves request/response bytes and exposes token-free fa
     ["fetch", "http://upstream.test/bot1:x/sendMessage", {
       body: '{"ok":true}',
       headers: {
+        "accept-encoding": "identity",
         "content-length": "11",
         "content-type": "application/json",
       },
