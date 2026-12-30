@@ -17,16 +17,15 @@ const DEFAULT_CONFIG = Object.freeze({
   localUpdateStateSeed: "",
 });
 
-// Поля Message, которые OpenClaw уже умеет представить как текст либо медиа.
-const OPENCLAW_READABLE_MESSAGE_FIELDS = new Set([
-  "text", "caption", "rich_message", "photo", "audio", "document", "video",
-  "animation", "voice", "video_note", "sticker", "location", "contact", "venue",
-]);
+// Содержимое от людей, которое OpenClaw пока не показывает: вместо него агент получит
+// текстовую пометку. Служебные события (темы, участники, закрепления) текста не получают.
+const UNREADABLE_CONTENT_FIELDS = [
+  "checklist", "game", "giveaway", "giveaway_winners", "invoice", "paid_media", "story", "widget",
+];
 
-// Служебные поля Message; оставшиеся ключи — содержательный тип, который нельзя
-// молча потерять только потому, что текущая версия OpenClaw его ещё не рендерит.
+// Обычные поля Message: в журнал формы update попадают только остальные ключи.
 const TELEGRAM_MESSAGE_ENVELOPE_FIELDS = new Set([
-  "message_id", "message_thread_id", "from", "sender_chat", "sender_business_bot",
+  "message_id", "message_thread_id", "is_topic_message", "from", "sender_chat", "sender_business_bot",
   "date", "chat", "business_connection_id", "is_from_offline", "reply_to_message",
   "external_reply", "quote", "reply_to_story", "via_bot", "edit_date",
   "has_protected_content", "is_automatic_forward", "forward_origin", "forward_date",
@@ -287,19 +286,12 @@ class LegacyUpdateBridge {
     }
 
     const message = normalized.message;
-    if (message && typeof message === "object" && !Array.isArray(message)) {
-      const contentFields = Object.keys(message)
-        .filter((key) => !TELEGRAM_MESSAGE_ENVELOPE_FIELDS.has(key))
-        .filter((key) => !OPENCLAW_READABLE_MESSAGE_FIELDS.has(key));
-      const hasReadableContent = Object.keys(message)
-        .some((key) => OPENCLAW_READABLE_MESSAGE_FIELDS.has(key));
-      if (!hasReadableContent && contentFields.length > 0) {
+    if (message && !message.text && !message.caption) {
+      const unreadable = UNREADABLE_CONTENT_FIELDS.filter((key) => message[key]);
+      if (unreadable.length > 0) {
         normalized = {
           ...normalized,
-          message: {
-            ...message,
-            text: `[Telegram content received: ${contentFields.sort().join(", ")}]`,
-          },
+          message: { ...message, text: `[Telegram content received: ${unreadable.join(", ")}]` },
         };
       }
     }
