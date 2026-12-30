@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 
 import { PerBotPollCoordinator } from "../src/per-bot-poll-coordinator.mjs";
 
@@ -74,4 +76,30 @@ test("shutdown aborts active, waiting and new polls", async () => {
   await nextTurn();
   coordinator.close(new Error("shutdown"));
   for (const poll of [active, waiting, coordinator.run("1", noBody, noBody)]) await assert.rejects(poll, /shutdown/u);
+});
+
+test("a cancelled waiting poll releases its body before the active one finishes", async () => {
+  setFlagsFromString("--expose-gc");
+  const collect = runInNewContext("gc");
+  const coordinator = new PerBotPollCoordinator(1);
+  const gate = Promise.withResolvers();
+  const active = coordinator.run("1", noBody, () => gate.promise);
+  await nextTurn();
+  const bodies = [];
+  for (let i = 0; i < 5; i += 1) {
+    const client = new AbortController();
+    const waiting = coordinator.run("1", async () => {
+      const body = Buffer.alloc(4 << 20);
+      bodies.push(new WeakRef(body));
+      return body;
+    }, noBody, client.signal);
+    await nextTurn();
+    client.abort(new Error("client left"));
+    await assert.rejects(waiting, /client left/u);
+  }
+  await nextTurn();
+  collect();
+  assert.deepEqual(bodies.map((body) => body.deref()?.length), [undefined, undefined, undefined, undefined, undefined]);
+  gate.resolve("done");
+  assert.equal(await active, "done");
 });

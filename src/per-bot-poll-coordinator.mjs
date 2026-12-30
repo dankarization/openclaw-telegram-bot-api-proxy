@@ -17,20 +17,25 @@ export class PerBotPollCoordinator {
     lane.admitted += 1;
     this.#lanes.set(botId, lane);
     try {
-      const body = await readBody();
+      // Отменённый запрос стоит в очереди до конца активного, поэтому тело и poll сразу отпускаем.
+      let job = { body: await readBody(), poll };
       signal?.throwIfAborted();
       let started = false;
       const turn = lane.tail.then(() => {
         signal?.throwIfAborted();
         this.#shutdown.signal.throwIfAborted();
         started = true;
-        return poll(body, this.#shutdown.signal);
+        return job.poll(job.body, this.#shutdown.signal);
       });
       lane.tail = turn.catch(() => {});
       return await new Promise((resolve, reject) => {
         turn.then(resolve, reject);
         // Начатый цикл доводим до конца: Telegram уже мог применить offset.
-        signal?.addEventListener("abort", () => started || reject(signal.reason), { once: true });
+        signal?.addEventListener("abort", () => {
+          if (started) return;
+          job = null;
+          reject(signal.reason);
+        }, { once: true });
       });
     } finally {
       lane.admitted -= 1;
