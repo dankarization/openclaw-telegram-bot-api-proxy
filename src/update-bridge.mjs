@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fsModule from "node:fs";
 
 import {
@@ -38,6 +39,11 @@ function normalizeUpdate(update) {
     return { ...update, message: { ...message, text: `[Telegram content received: ${unreadable.join(", ")}]` } };
   }
   return message === update.message ? update : { ...update, message };
+}
+
+// Отпечаток полного токена: ID бота публичный и прав не даёт, а сам секрет здесь не храним.
+function tokenDigest(token) {
+  return createHash("sha256").update(token).digest("hex");
 }
 
 /**
@@ -186,15 +192,19 @@ export class UpdateBridge {
     // Иначе local выдал бы те же ID или счёл свои updates уже подтверждёнными.
     const local = this.#local.get(botId);
     if (local) local.virtual = Math.max(local.virtual, last);
-    this.#unconfirmedCloud.set(botId, result);
+    this.#unconfirmedCloud.set(botId, { owner: tokenDigest(token), updates: result });
     return result;
   }
 
   // Позиция в cloud сдвигается сразу после ответа, поэтому потерянный ответ повторяем сами.
   replayCloud(req, token, body) {
     const botId = botIdFromToken(token);
+    const saved = this.#unconfirmedCloud.get(botId);
+    // Повтор уходит без обращения к Telegram, поэтому токен сверяем сами. Чужой запрос идёт
+    // дальше обычным путём, получает отказ от Telegram и не трогает сохранённую пачку.
+    if (saved?.owner !== tokenDigest(token)) return [];
     const offset = this.#requestedOffset(req, body) ?? 0;
-    const updates = (this.#unconfirmedCloud.get(botId) ?? []).filter((update) => update.update_id >= offset);
+    const updates = saved.updates.filter((update) => update.update_id >= offset);
     if (updates.length === 0) this.#unconfirmedCloud.delete(botId);
     return updates;
   }
