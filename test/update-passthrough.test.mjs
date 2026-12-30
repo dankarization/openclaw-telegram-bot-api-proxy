@@ -250,3 +250,40 @@ test("a send that never reached local is delivered through cloud once", async (t
   assert.equal((await rawBotApiRequest(harness.proxyRoot, token, "sendMessage", { chat_id: 1 })).status, 200);
   assert.equal(harness.cloud.requests.length, 1);
 });
+
+// Как настоящий Bot API: чужой секрет отклоняется, даже если ID бота верный.
+const onlyFor = (token, answer) => (request) => (
+  request.token === token ? answer(request) : json(401, { ok: false, error_code: 401, description: "Unauthorized" })
+);
+
+test("another secret with the same bot ID cannot read or drop saved cloud updates", async (t) => {
+  const token = "300010:replay-owner-secret-1234567890";
+  const stranger = "300010:replay-stranger-secret-1234567890";
+  let localDown = false;
+  const cloud = queue(numbered(topicEvents, 10));
+  const harness = await startHarness(t, {
+    captureBodies: true,
+    env: {
+      ENABLE_CLOUD_GETUPDATES_FALLBACK: "1",
+      ENABLE_CLOUD_GETUPDATES_ON_LOCAL_EMPTY: "1",
+      CLOUD_PENDING_FALLBACK_DELAY_MS: "0",
+      LOCAL_GETUPDATES_MAX_ATTEMPTS: "1",
+    },
+    local: onlyFor(token, (request) => {
+      if (request.method !== "getUpdates") return healthyGetMe(request);
+      return localDown ? json(503, { ok: false }) : json(200, { ok: true, result: [] });
+    }),
+    cloud: onlyFor(token, (request) => (request.method === "getUpdates"
+      ? cloud.answer(request)
+      : json(200, { ok: true, result: { pending_update_count: 1 } }))),
+  });
+  const expected = numbered(topicEvents, 1000);
+  assert.deepEqual((await poll(harness, token, 1000)).payload.result, expected);
+  localDown = true;
+  for (const offset of [0, 1000, 999999]) {
+    const response = await poll(harness, stranger, offset);
+    assert.equal(response.status, 401, `offset ${offset}`);
+    assert.equal(response.payload.result, undefined);
+  }
+  assert.deepEqual((await poll(harness, token, 1000)).payload.result, expected, "пачка владельца на месте");
+});

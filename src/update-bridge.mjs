@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fsModule from "node:fs";
 
 import {
@@ -36,6 +37,11 @@ const TELEGRAM_MESSAGE_ENVELOPE_FIELDS = new Set([
 
 export function botIdFromToken(token) {
   return String(token || "").split(":", 1)[0] || "";
+}
+
+// Отпечаток полного токена: ID бота публичный и прав не даёт, а сам секрет здесь не храним.
+function tokenDigest(token) {
+  return createHash("sha256").update(String(token || "")).digest("hex");
 }
 
 export function createLegacyUpdateBridge(options = {}) {
@@ -218,8 +224,12 @@ class LegacyUpdateBridge {
   // Cloud cursor сдвигается сразу после ответа, поэтому потерянный ответ повторяем сами.
   replayCloudUpdates(req, token, body) {
     const botId = botIdFromToken(token);
+    const saved = this.#unconfirmedCloudUpdates.get(botId);
+    // Повтор уходит без обращения к Telegram, поэтому токен сверяем сами. Чужой запрос идёт
+    // дальше обычным путём, получает отказ от Telegram и не трогает сохранённую пачку.
+    if (!saved || saved.owner !== tokenDigest(token)) return null;
     const offset = requestOffsetValue(req, body) ?? 0;
-    const result = (this.#unconfirmedCloudUpdates.get(botId) ?? []).filter((update) => update.update_id >= offset);
+    const result = saved.updates.filter((update) => update.update_id >= offset);
     if (result.length === 0) {
       this.#unconfirmedCloudUpdates.delete(botId);
       return null;
@@ -394,7 +404,7 @@ class LegacyUpdateBridge {
           filterStaleUpdates: true,
         });
         this.#logger(`method=getUpdates target=cloud action=virtualized-update-id count=${result.length} dropped=${payload.result.length - result.length} cloudFloor=${nextCloudFloor} virtualFloor=${nextVirtualFloor}`);
-        this.#unconfirmedCloudUpdates.set(botId, result);
+        this.#unconfirmedCloudUpdates.set(botId, { owner: tokenDigest(token), updates: result });
         return {
           upstream: this.#jsonResponse(upstream, { ...payload, result }),
           dropped: payload.result.length - result.length,
@@ -472,7 +482,7 @@ class LegacyUpdateBridge {
         this.#logger(`method=getUpdates target=cloud action=virtualized-update-id count=${result.length} dropped=${payload.result.length - result.length} cloudFloor=${nextCloudFloor} virtualFloor=${nextVirtualFloor}`);
       }
 
-      this.#unconfirmedCloudUpdates.set(botId, result);
+      this.#unconfirmedCloudUpdates.set(botId, { owner: tokenDigest(token), updates: result });
       return {
         upstream: this.#jsonResponse(upstream, { ...payload, result }),
         dropped: payload.result.length - result.length,
