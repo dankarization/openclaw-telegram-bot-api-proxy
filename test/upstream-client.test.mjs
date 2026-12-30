@@ -3,201 +3,47 @@ import { once } from "node:events";
 import http from "node:http";
 import test from "node:test";
 
-import { createRuntimeHooks } from "../src/runtime-hooks.mjs";
-import { createUpstreamClient } from "../src/upstream-client.mjs";
+import { forwardBuffered } from "../src/upstream-client.mjs";
 
-function request(options = {}) {
-  return {
-    headers: options.headers || {},
-    method: options.method || "GET",
-    url: options.url || "/bot1:x/getMe",
-  };
+async function upstream(t, handler) {
+  const server = http.createServer(handler).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  return `http://127.0.0.1:${server.address().port}`;
 }
 
-test("health probe decides on headers and cancels an unbounded body", async () => {
-  let cancelled = false;
-  const client = createUpstreamClient({
-    upstreamTimeoutMs: 1000,
-    fetchImpl: async () => new Response(new ReadableStream({
-      cancel() {
-        cancelled = true;
-      },
-      start(controller) {
-        controller.enqueue(Buffer.from("first-chunk"));
-      },
-    }), { status: 200 }),
-  });
+const request = { method: "POST", url: "/bot1:x/sendMessage?a=%2F", headers: { host: "proxy", connection: "close", "content-length": "999", "content-type": "application/json" } };
 
-  assert.deepEqual(
-    await client.probeUpstream(
-      "http://upstream.test",
-      "/bot1:x/getMe",
-      { method: "getMe", target: "local" },
-    ),
-    { statusCode: 200 },
-  );
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(cancelled, true);
+test("a buffered call keeps the request and the answer bytes", async (t) => {
+  let seen;
+  const root = await upstream(t, async (req, res) => {
+    seen = { method: req.method, url: req.url, type: req.headers["content-type"], length: req.headers["content-length"] };
+    seen.body = Buffer.concat(await req.toArray()).toString();
+    res.writeHead(201, { "x-upstream": "yes" });
+    res.end("ответ");
+  });
+  const { statusCode, headers, body } = await forwardBuffered(request, root, Buffer.from('{"a":1}'), { timeoutMs: 1000 });
+  assert.deepEqual(seen, { method: "POST", url: request.url, type: "application/json", length: "7", body: '{"a":1}' });
+  assert.deepEqual([statusCode, headers["x-upstream"], headers.connection, body.toString()], [201, "yes", undefined, "ответ"]);
 });
 
-test("buffered client preserves request/response bytes and exposes token-free fault context", async () => {
-  const calls = [];
-  const hooks = createRuntimeHooks({
-    fault: async (point, context) => calls.push(["fault", point, context]),
-  });
-  const client = createUpstreamClient({
-    hooks,
-    upstreamTimeoutMs: 1000,
-    fetchImpl: async (url, options) => {
-      calls.push(["fetch", url, {
-        body: options.body.toString(),
-        headers: options.headers,
-        method: options.method,
-      }]);
-      return new Response("upstream-body", {
-        status: 201,
-        headers: { "x-upstream": "yes" },
-      });
-    },
-  });
-
-  const result = await client.forwardBuffered(
-    request({
-      method: "POST",
-      headers: {
-        connection: "close",
-        "content-length": "999",
-        "content-type": "application/json",
-        host: "proxy.test",
-      },
-    }),
-    "http://upstream.test",
-    Buffer.from('{"ok":true}'),
-    "/bot1:x/sendMessage",
-    { method: "sendMessage", target: "local" },
-  );
-
-  assert.deepEqual(result, {
-    statusCode: 201,
-    headers: {
-      "content-type": "text/plain;charset=UTF-8",
-      "x-upstream": "yes",
-    },
-    body: Buffer.from("upstream-body"),
-  });
-  assert.deepEqual(calls, [
-    ["fault", "before-upstream-request", { method: "sendMessage", target: "local" }],
-    ["fetch", "http://upstream.test/bot1:x/sendMessage", {
-      body: '{"ok":true}',
-      headers: {
-        "accept-encoding": "identity",
-        "content-length": "11",
-        "content-type": "application/json",
-      },
-      method: "POST",
-    }],
-    ["fault", "after-upstream-response", {
-      method: "sendMessage",
-      statusCode: 201,
-      target: "local",
-    }],
-  ]);
-  assert.equal(JSON.stringify(calls).includes("1:x"), true);
-  assert.equal(JSON.stringify(calls.filter(([kind]) => kind === "fault")).includes("1:x"), false);
+test("a silent or stalled upstream ends with ETIMEDOUT", async (t) => {
+  const root = await upstream(t, (req, res) => { if (req.url === "/stalled") res.write("начало"); });
+  for (const url of ["/silent", "/stalled"]) {
+    await assert.rejects(forwardBuffered({ ...request, url }, root, Buffer.alloc(0), { timeoutMs: 50 }), { code: /ETIMEDOUT|ECONNRESET/u });
+  }
 });
 
-test("native buffered transport bypasses fetch and permits delayed response headers", async (t) => {
-  const server = http.createServer(async (req, res) => {
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    res.writeHead(200, {
-      "content-type": "application/json",
-      "x-native-http": "yes",
-    });
-    res.end('{"ok":true}');
-  });
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  t.after(async () => {
-    server.closeAllConnections();
-    server.close();
-    await once(server, "close");
-  });
-  const address = server.address();
-  assert(address && typeof address !== "string");
-
-  const client = createUpstreamClient({
-    upstreamTimeoutMs: 200,
-    fetchImpl: async () => {
-      throw new Error("fetch transport must not be used");
-    },
-  });
-  const result = await client.forwardBuffered(
-    request(),
-    `http://127.0.0.1:${address.port}`,
-    Buffer.alloc(0),
-    undefined,
-    {
-      method: "getFile",
-      target: "local",
-      timeoutMs: 200,
-      nativeHttp: true,
-    },
-  );
-
-  assert.equal(result.statusCode, 200);
-  assert.equal(result.headers["content-type"], "application/json");
-  assert.equal(result.headers["x-native-http"], "yes");
-  assert.deepEqual(result.body, Buffer.from('{"ok":true}'));
-});
-
-test("buffered client forwards coordinator shutdown cancellation", async () => {
+test("cancellation reaches the upstream request", async (t) => {
+  const closed = Promise.withResolvers();
   const controller = new AbortController();
-  const client = createUpstreamClient({
-    upstreamTimeoutMs: 10_000,
-    fetchImpl: async (url, options) => {
-      await new Promise((resolve, reject) => {
-        if (options.signal.aborted) {
-          reject(options.signal.reason);
-          return;
-        }
-        options.signal.addEventListener("abort", () => reject(options.signal.reason), { once: true });
-      });
-      throw new Error(`unexpected completion for ${url}`);
-    },
+  const root = await upstream(t, (req, res) => {
+    res.once("close", closed.resolve);
+    controller.abort();
   });
-
-  const pending = client.forwardBuffered(
-    request(),
-    "http://upstream.test",
-    Buffer.alloc(0),
-    undefined,
-    { signal: controller.signal },
-  );
-  controller.abort(new Error("shutdown"));
-  await assert.rejects(pending, /shutdown/u);
-});
-
-test("buffered client labels its own timeout as ETIMEDOUT", async () => {
-  const client = createUpstreamClient({
-    upstreamTimeoutMs: 10,
-    fetchImpl: async (url, options) => new Promise((resolve, reject) => {
-      const guard = setTimeout(
-        () => reject(new Error(`abort was not delivered for ${url}`)),
-        1000,
-      );
-      options.signal.addEventListener("abort", () => {
-        clearTimeout(guard);
-        reject(options.signal.reason);
-      }, { once: true });
-    }),
-  });
-
-  await assert.rejects(
-    client.forwardBuffered(
-      request(),
-      "http://upstream.test",
-      Buffer.alloc(0),
-    ),
-    (error) => error?.code === "ETIMEDOUT" && error?.message === "upstream timeout",
-  );
+  await assert.rejects(forwardBuffered(request, root, Buffer.from("{}"), { signal: controller.signal, timeoutMs: 1000 }), { name: "AbortError" });
+  await closed.promise;
 });

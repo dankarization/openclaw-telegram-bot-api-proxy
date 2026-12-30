@@ -21,7 +21,7 @@ import {
   rawBotApiRequest,
   rawGetFile,
   rawGetUpdates,
-  runProxyWithInvalidSeed,
+  runProxyToExit,
   startHarness,
   text,
   waitForOutput,
@@ -147,7 +147,6 @@ test("getFile still tries local when the 2-second health check aborts", async (t
     harness.cloud.requests.filter((request) => request.method === "getFile").length,
     0,
   );
-  await waitForOutput(harness.output, "local=down reason=20");
 });
 
 test("getFile retries local ETIMEDOUT and succeeds without cloud", async (t) => {
@@ -1011,7 +1010,7 @@ test("getUpdates normalizes business and guest messages without logging their te
   assert.deepEqual(updates[0].message, updates[0].business_message);
   assert.deepEqual(updates[1].message, updates[1].guest_message);
   assert.equal(updates[2].message.text, "[Telegram content received: checklist]");
-  await waitForOutput(harness.output, "action=inbound-update-shape source=local update=business_message,message");
+  await waitForOutput(harness.output, "action=inbound-update-shape source=local new=update_id,business_message,message");
   assert.equal(harness.output.value.includes("business rich"), false);
   assert.equal(harness.output.value.includes("guest text"), false);
   assert.equal(harness.output.value.includes("private checklist"), false);
@@ -1057,9 +1056,8 @@ test("a bridge seed can re-anchor above bot-scoped durable event high-water with
     cloud: (request) => healthyGetMe(request),
   });
 
-  // The downstream ACK cursor may lag behind IDs already present in a durable
-  // ingress spool. The paired anchor must keep the native request at 6 while
-  // issuing the first new virtual ID above this bot's durable event high-water (1200).
+  // Offset клиента может отставать от уже сохранённых им ID: запрос к local всё равно
+  // идёт с 6, а первый новый ID выдаётся выше сохранённых (1200).
   assert.deepEqual((await getUpdates(harness.proxyRoot, token, 1001)).map((update) => update.update_id), [1201]);
   assert.deepEqual(localOffsets, ["6"]);
   assert.match(harness.output.value, /localUpdateStateSeeds=2/u);
@@ -1076,7 +1074,7 @@ test("malformed, duplicate, and unsafe bridge seeds fail startup", async () => {
     "787878:5",
   ];
   for (const seed of invalidSeeds) {
-    const result = await runProxyWithInvalidSeed(seed);
+    const result = await runProxyToExit({ LOCAL_UPDATE_STATE_SEED: seed });
     assert.notEqual(result.code, 0, `seed unexpectedly started proxy: ${seed}`);
     assert.equal(result.signal, null);
     assert.match(result.output, /LOCAL_UPDATE_STATE_SEED/u);
@@ -1112,7 +1110,7 @@ test("successful empty local polling never probes cloud by default", async (t) =
   assert.deepEqual(await getUpdates(harness.proxyRoot, token, 1000), []);
   assert.equal(harness.cloud.requests.filter((request) => request.method === "getWebhookInfo").length, 0);
   assert.equal(harness.cloud.requests.filter((request) => request.method === "getUpdates").length, 0);
-  assert.match(harness.output.value, /cloudGetUpdatesOnLocalEmpty=disabled/u);
+  assert.match(harness.output.value, /"cloudPollOnLocalEmpty":false/u);
 });
 
 test("empty-local cloud pending rescue remains available by explicit opt-in", async (t) => {
@@ -1562,8 +1560,7 @@ test("cloud-local-cloud recovery advances the shared virtual cursor", async (t) 
   assert.deepEqual(cloudOffsets, ["0", "11"]);
 });
 
-// Synthetic local Bot API responses over real HTTP, through the actual proxy
-// child and OS filesystem. No Telegram traffic, credentials or polling owner.
+// Поддельный local Bot API, но настоящие процесс proxy, HTTP и файлы на диске.
 async function localCache(t) {
   const root = await mkdtemp(path.join(process.env.TMPDIR || tmpdir(), "proxy-local-media-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1583,7 +1580,7 @@ async function localFileHarness(t, root, files, env = {}) {
         if (file) return json(200, { ok: true, result: file });
         return json(400, { ok: false });
       }
-      // Deliberately no /file endpoint (the real local Bot API lacks it).
+      // Маршрута /file нет намеренно: у настоящего local Bot API его тоже нет.
       return healthyGetMe(request);
     },
     cloud: () => json(500, { ok: false, description: "cloud must not be called" }),
@@ -1752,7 +1749,7 @@ test("slow remote download backpressures and repeated cancellation releases desc
     res.destroy();
     await waitForNoFileDescriptor(harness.child.pid, filename);
   }
-  // A completed probe must see one active stream, not accumulated cancellations.
+  // Отменённые загрузки не должны накапливаться в счётчике.
   const probe = await fetch(fileUrl(harness, remoteToken, filename), { method: "HEAD" });
   assert.equal(probe.status, 200);
   await waitForOutput(harness.output, "target=local-file stream=download status=200 activeStreaming=1");
@@ -1806,7 +1803,7 @@ test("raw encoded traversal/malformed paths cannot reuse a local grant; absent o
     return res.statusCode;
   }
   const prefix = `/file/bot${remoteToken}/`;
-  assert.equal(await rawStatus(`${prefix}${encodeURIComponent(root)}/nested/%2e%2e/good.bin`), 404);
+  assert.equal(await rawStatus(`${prefix}${encodeURIComponent(root)}/nested/%2e%2e/good.bin`), 400);
   assert.equal(await rawStatus(`${prefix}${encodeURIComponent(root)}/%00good.bin`), 404);
   assert.equal(await rawStatus(`${prefix}%zz`), 400);
   assert.equal(await rawStatus(`${prefix}${encodeURIComponent(root)}%252Fgood.bin`), 404);
@@ -1943,10 +1940,36 @@ test("retrying an uncommitted local batch replays its virtual IDs until the clie
   });
   const poll = async (offset) => (await getUpdates(harness.proxyRoot, token, offset)).map(u => u.update_id);
   assert.deepEqual(await poll(1201), [1201, 1202, 1203]);
-  // The first response reached the client but the local database write failed.
+  // Первый ответ дошёл до клиента, но тот не смог его сохранить.
   assert.deepEqual(await poll(1201), [1201, 1202, 1203]);
   assert.deepEqual(await poll(1202), [1202, 1203]);
   assert.deepEqual(await poll(1204), []);
   assert.deepEqual(await poll(1201), []);
   assert.deepEqual(offsets, [6, 6, 7, 9, 9]);
+});
+
+test("a disguised path cannot reach another method", async (t) => {
+  const token = "300013:disguised-path-secret-1234567890";
+  const harness = await startHarness(t, {
+    env: { ENABLE_CLOUD_GETUPDATES_FALLBACK: "1" },
+    local: () => json(503, { ok: false }),
+    cloud: () => json(200, { ok: true, result: true }),
+  });
+  const { hostname, port } = new URL(harness.proxyRoot);
+  // fetch сам свернул бы такой путь, поэтому отправляем его как есть.
+  for (const rawPath of [
+    `/bot${token}/sendMessage/../setWebhook?url=https://example.test`,
+    `/bot${token}/sendMessage/%2e%2e/setWebhook`,
+    `/bot${token}/sendMessage%2F..%2FsetWebhook`,
+    `/bot${token}/sendMessage\\..\\setWebhook`,
+    `/bot${token}/sendMessage/../getUpdates`,
+    `/file/bot${token}/documents/../../../bot${token}/setWebhook`,
+  ]) {
+    const [response] = await once(http.get({ hostname, port, path: rawPath }), "response");
+    response.resume();
+    await once(response, "end");
+    assert.equal(response.statusCode, 400, rawPath);
+  }
+  assert.equal(harness.cloud.requests.length, 0);
+  assert.equal(harness.local.requests.length, 0);
 });

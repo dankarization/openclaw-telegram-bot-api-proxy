@@ -19,8 +19,7 @@ function beneath(root, filename) {
 }
 
 function grantKey(token, filename) {
-  // Do not retain credentials or authorize a guessed/rotated secret merely
-  // because it shares the public bot ID used by the affinity cache.
+  // Хеш вместо токена: секрет не хранится, а чужой токен с тем же bot ID не подойдёт.
   return createHash("sha256").update(token).update("\0").update(filename).digest("hex");
 }
 
@@ -33,9 +32,9 @@ function unavailable(res, status = 404) {
   return { statusCode: status };
 }
 
-/** Linux host-local files exposed only after an authenticated local getFile.
- * The configured rewrite destination is the only readable root. Grants are
- * bounded, process-local and exact-token/path scoped.
+/**
+ * Отдаёт файлы local API с диска (только Linux) и лишь после успешного getFile.
+ * Читать можно один корень; разрешение привязано к точному токену и пути.
  */
 export class LocalFileDownloads {
   #root;
@@ -72,7 +71,7 @@ export class LocalFileDownloads {
       while (this.#grants.size >= this.#maxGrants) this.#grants.delete(this.#grants.keys().next().value);
       this.#grants.set(key, { at: now, size });
     } catch {
-      // Invalid metadata never grants filesystem access or alters getFile.
+      // Непонятный ответ просто не даёт доступа к файлу.
     }
   }
 
@@ -101,14 +100,12 @@ export class LocalFileDownloads {
       const root = await this.#realRoot;
       if (!root || root === "/" || await realpath(this.#root) !== root) return unavailable(res);
       const resolved = await realpath(filename);
-      // Root itself may be a configured symlink, but no alias below that root
-      // may redirect an authorized pathname to another bot/cache file.
+      // Сам корень может быть symlink, но ссылки внутри него запрещены.
       const expected = path.join(root, path.relative(this.#root, filename));
       if (!beneath(root, resolved) || resolved !== expected) return unavailable(res);
-      // O_NONBLOCK prevents a substituted FIFO from pinning this process.
+      // O_NONBLOCK: подменённый FIFO не должен подвесить процесс.
       handle = await open(resolved, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      // Verify the opened descriptor too: ancestor renames/symlinks must not
-      // turn an approved cache pathname into an escape.
+      // Каталог могли подменить между проверкой и открытием, поэтому проверяем и дескриптор.
       const opened = await realpath(`/proc/self/fd/${handle.fd}`);
       const stat = await handle.stat();
       if (opened !== resolved || !beneath(root, opened) || !stat.isFile()
@@ -122,7 +119,7 @@ export class LocalFileDownloads {
       });
       if (req.method === "HEAD" || stat.size === 0) res.end();
       else {
-        // Bound by the validated size even if the upstream cache file grows.
+        // Файл мог вырасти: отдаём ровно проверенный размер.
         const source = handle.createReadStream({ autoClose: false, end: stat.size - 1 });
         let sent = 0;
         const integrity = new Transform({

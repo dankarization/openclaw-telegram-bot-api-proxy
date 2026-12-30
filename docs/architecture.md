@@ -54,9 +54,9 @@ updates и native ID не считаются идентичными local API. C
 2. `getUpdates` всегда читает bounded body. JSON/form/малые API-запросы до
    `BUFFER_LIMIT_BYTES` также буферизуются. `/file/...`, multipart и прочие
    большие тела идут streaming-путём.
-3. Короткий local health-check использует `getMe`; успешный результат
-   кэшируется. Это ускоряет обычные запросы, но не отменяет обязательную local
-   попытку `getFile`.
+3. Перед обычным методом proxy проверяет local коротким `getMe`, если за
+   последние `LOCAL_HEALTH_TTL_MS` local ничего не отвечал. `getUpdates`,
+   `getFile` и multipart идут в local без этой проверки.
 4. Ответ проходит method-specific guard, после чего возвращается OpenClaw.
    Логи содержат target, status, latency, fallback reason и streaming counters.
 
@@ -74,8 +74,7 @@ Proxy резервирует bot-scoped admission slot до чтения body. �
 - Клиент отключился после начала cycle: upstream cycle завершается под lock,
   потому что Telegram уже мог применить offset.
 
-Только один полный cycle данного bot ID одновременно выполняет health-check,
-local retry, cursor translation, stale filtering, ACK и cloud decision. Другие
+Только один полный cycle данного bot ID одновременно выполняет local retry, cursor translation, stale filtering, ACK и cloud decision. Другие
 bot ID работают параллельно.
 
 ### Local path
@@ -107,6 +106,11 @@ proxy возвращает local failure. Это fail-closed правило пр
 
 `ENABLE_CLOUD_GETUPDATES_ON_LOCAL_EMPTY=1` включает отдельный best-effort
 bootstrap после выдержки pending backlog. Текущий безопасный default — `0`.
+
+Содержимое updates не меняется, кроме двух случаев: `business_message` и
+`guest_message` дублируются в `message`, а сообщение с содержимым, которое
+OpenClaw не показывает (checklist, game, story и подобные), получает поясняющий
+`text`. Служебные события, включая `forum_topic_*`, проходят как есть.
 
 ### Native и virtual ID
 
@@ -142,7 +146,7 @@ Proxy не читает SQLite/spool OpenClaw автоматически. Про
 
 ### `getFile`
 
-`getFile` не доверяет короткому health-check и всегда начинает с local API.
+`getFile` всегда начинает с local API, без health-check.
 Дальше timeout зависит от того, допустим ли cloud fallback:
 
 1. cloud-sourced или подтверждённо малый файл получает до трёх быстрых local
@@ -204,7 +208,8 @@ effect и всё равно имеет меньшие файловые лими�
 | Событие | Решение |
 | --- | --- |
 | Local health-check failed для обычного buffered метода | Cloud, если метод разрешён policy |
-| Local network/timeout | Cloud, если policy разрешает; для `getUpdates` нужен cursor |
+| Local недоступен (соединение не установлено) | Cloud, если policy разрешает; для `getUpdates` нужен cursor |
+| Обрыв или timeout после отправки запроса | Cloud только для методов, повтор которых ничего не дублирует; `sendMessage`, `createForumTopic` и подобные получают ошибку |
 | Local HTTP 5xx | Cloud только для безопасной группы методов |
 | Local HTTP 401/404 | Cloud retry для разрешённых методов, кроме `getUpdates` |
 | Local `getFile` HTTP 400 | Metadata-gated cloud retry |
@@ -224,7 +229,7 @@ Process-local state включает:
 - cloud pending-probe cache;
 - media source/size caches и bounded token-digest local-file grants;
 - FIFO lanes и active streaming counters;
-- recent internal ACK suppression.
+- последняя пачка из cloud, которую клиент ещё не подтвердил.
 
 После restart эти структуры очищаются. Проверенный local affine bridge может
 быть восстановлен через seed. Persistent Docker volume local Bot API не должен
