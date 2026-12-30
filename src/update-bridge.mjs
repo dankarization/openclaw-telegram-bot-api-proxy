@@ -50,6 +50,8 @@ class LegacyUpdateBridge {
   #config;
   #cloudUpdateStateByBotId = new Map();
   #localUpdateStateByBotId = new Map();
+  // The mapping high-water tracks issued IDs. Only the consumer can acknowledge them.
+  #confirmedLocalFloorByBotId = new Map();
   #observedInboundUpdateShapes = new Set();
   #seededLocalUpdateStateCount;
 
@@ -109,6 +111,7 @@ class LegacyUpdateBridge {
     }
     for (const { botId, localFloor, virtualFloor } of parsedEntries) {
       this.#localUpdateStateByBotId.set(botId, { localFloor, virtualFloor });
+      this.#confirmedLocalFloorByBotId.set(botId, localFloor);
     }
     return parsedEntries.length;
   }
@@ -222,10 +225,15 @@ class LegacyUpdateBridge {
     }
 
     const requestedOffset = requestOffsetValue(req, body);
-    let localOffset = state.localFloor + 1;
-    if (requestedOffset != null && requestedOffset > state.virtualFloor) {
-      localOffset = state.localFloor + (requestedOffset - state.virtualFloor);
-    }
+    const previous = this.#confirmedLocalFloorByBotId.get(botId) ?? state.localFloor;
+    // A response may have been lost or the consumer may have failed to spool it.
+    // Repeating the same virtual offset must request the same native batch.
+    const requestedLocal = requestedOffset == null
+      ? previous + 1
+      : state.localFloor + (requestedOffset - state.virtualFloor);
+    const localOffset = Math.max(previous + 1, requestedLocal);
+    const confirmed = Math.min(state.localFloor, localOffset - 1);
+    this.#confirmedLocalFloorByBotId.set(botId, confirmed);
     const translated = bodyWithOffset(req, body, localOffset);
     return {
       req: requestWithUrl(req, translated.reqUrl),
@@ -505,6 +513,7 @@ class LegacyUpdateBridge {
       return false;
     }
     this.#localUpdateStateByBotId.set(botId, { localFloor, virtualFloor });
+    this.#confirmedLocalFloorByBotId.set(botId, localFloor);
     this.#logger(`method=getUpdates target=local action=bridge-local-update-ids localFloor=${localFloor} virtualFloor=${virtualFloor}`);
     return true;
   }
@@ -525,7 +534,7 @@ class LegacyUpdateBridge {
         dropped += 1;
         continue;
       }
-      if (localUpdateId <= state.localFloor) {
+      if (localUpdateId <= (this.#confirmedLocalFloorByBotId.get(botId) ?? state.localFloor)) {
         dropped += 1;
         maxDroppedUpdateId = Math.max(maxDroppedUpdateId ?? localUpdateId, localUpdateId);
         continue;

@@ -78,6 +78,31 @@ jq '{
 
 ## Логи
 
+Для buffered `getFile` пишутся `action=request-start`, `action=attempt-start`,
+`action=attempt-finish` и `action=request-finish`. `requestId` объединяет события
+одного HTTP-запроса; `botId` и `fileHash` позволяют сопоставлять повторные запросы
+к одному файлу. `fileHash` — HMAC от credential и file_id со случайной солью
+процесса; после restart он меняется. Token, file_id, file_path и произвольные
+upstream descriptions в этих событиях не выводятся. Ошибка Telegram описывается
+числовыми `telegramErrorCode`, `retryAfterSeconds` и фиксированной категорией
+`telegramError`; неизвестная description отмечается как `unclassified`.
+
+`outcome=client-abort` означает отмену со стороны клиента. Она не запускает
+повторы, cloud fallback и не меняет health backend. `durationMs` и фактические
+`localAttempts`/`cloudAttempts` позволяют отличить её от upstream timeout.
+Добавленный status retry охватывает только local HTTP 502/503/504, использует
+`LOCAL_GETFILE_MAX_ATTEMPTS` и оставшееся общее download window. HTTP 429
+возвращается клиенту без нового retry в proxy; его `retry_after` только отражается
+в диагностике. Правила доступа к cloud остаются прежними.
+
+Проверяйте effective timeout в установленной версии OpenClaw. В runtime
+2026.12.2 `getFile` ограничен 30 секундами, а media batch — 120 секундами;
+старые Telegram knobs `timeoutSeconds` и `retry` удалены из схемы. Приведённые
+ниже настройки timeout относятся к старым версиям, которые их поддерживали.
+Proxy не может продлить клиентский deadline; расширение его окна не устраняет
+клиентскую отмену. Изменение этих бюджетов в текущем OpenClaw требует отдельного
+проверенного изменения owning source.
+
 Unit пишет stdout и stderr в один файл. Для стандартного layout:
 
 ```bash
