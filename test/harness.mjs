@@ -95,6 +95,7 @@ async function startUpstream(target, handler, options = {}) {
     requests,
     root: `http://127.0.0.1:${address.port}`,
     async close() {
+      if (!server.listening) return;
       server.closeAllConnections();
       server.close();
       await once(server, "close");

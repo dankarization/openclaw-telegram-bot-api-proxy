@@ -372,6 +372,12 @@ function isClearlyLocalUnavailable(error) {
   return /\b(fetch failed|network request failed|socket hang up|connection reset|connection refused|network is unreachable|host is unreachable|timeout|timed out|aborted)\b/u.test(message);
 }
 
+// Соединение не установлено, значит local точно не выполнил запрос.
+function neverReachedLocal(error) {
+  return errorChain(error).some((item) => item?.syscall === "connect"
+    || ["ECONNREFUSED", "EHOSTUNREACH", "ENETUNREACH", "ENOTFOUND", "UND_ERR_CONNECT_TIMEOUT"].includes(item?.code));
+}
+
 function markLocalUnhealthy(reason) {
   localHealthyUntil = 0;
   localUnhealthyUntil = Date.now() + localUnhealthyCooldownMs;
@@ -791,6 +797,10 @@ async function handleBuffered(req, res, method, token, startedAt, options = {}) 
     if (method === "getFile" && signal?.aborted) throw signal.reason ?? error;
     if (cloudFallbackAllowed && isClearlyLocalUnavailable(error)) {
       markLocalUnhealthy(errorReason(error));
+      if (!fallbackPolicy.isRepeatable(method) && !neverReachedLocal(error)) {
+        log(`method=${method} target=local action=fallback-blocked fallbackReason=may-be-executed ${errorLogFields(error)} ms=${Date.now() - startedAt}`);
+        throw error;
+      }
       const fallbackRequest = applyGetUpdatesTimeoutCap(req, method, body, localGetUpdatesTimeoutSeconds);
       const cloudRequest = cloudRequestForGetUpdates(
         fallbackRequest.req,

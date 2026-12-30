@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { disconnect, healthyGetMe, json, rawBotApiRequest, startHarness } from "./harness.mjs";
+import { delayed, disconnect, healthyGetMe, json, rawBotApiRequest, startHarness } from "./harness.mjs";
 
 const NOW = Math.floor(Date.now() / 1000);
 const ALLOWED_UPDATES = ["message", "message_reaction", "widget_query"];
@@ -214,4 +214,39 @@ test("topic calls pass unchanged locally and through cloud when local is down", 
       topicCalls.map(([method, payload]) => [method, JSON.stringify(payload)]),
     );
   }
+});
+
+test("a call that may already have been executed is not repeated through cloud", async (t) => {
+  for (const [failure, status] of [
+    [() => disconnect(), 502],
+    [() => delayed(1000, json(200, { ok: true })), 502],
+    [() => json(500, { ok: false, description: "Internal Server Error: restart" }), 500],
+  ]) {
+    const harness = await startHarness(t, {
+      env: { UPSTREAM_TIMEOUT_MS: "150" },
+      local: (request) => healthyGetMe(request) || failure(),
+      cloud: () => json(200, { ok: true, result: true }),
+    });
+    const token = "300007:no-duplicates-secret-1234567890";
+    for (const method of ["sendMessage", "createForumTopic", "sendRichMessage"]) {
+      assert.equal((await rawBotApiRequest(harness.proxyRoot, token, method, { chat_id: 1 })).status, status, method);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(harness.cloud.requests, []);
+    // Повтор правки ничего не дублирует, поэтому спасение через cloud остаётся.
+    assert.equal((await rawBotApiRequest(harness.proxyRoot, token, "editMessageText", { chat_id: 1 })).status, 200);
+  }
+});
+
+test("a send that never reached local is delivered through cloud once", async (t) => {
+  const token = "300008:refused-connection-secret-1234567890";
+  const harness = await startHarness(t, {
+    env: { LOCAL_HEALTH_TTL_MS: "60000" },
+    local: healthyGetMe,
+    cloud: () => json(200, { ok: true, result: { message_id: 1 } }),
+  });
+  await rawBotApiRequest(harness.proxyRoot, token, "getMe", {});
+  await harness.local.close();
+  assert.equal((await rawBotApiRequest(harness.proxyRoot, token, "sendMessage", { chat_id: 1 })).status, 200);
+  assert.equal(harness.cloud.requests.length, 1);
 });
