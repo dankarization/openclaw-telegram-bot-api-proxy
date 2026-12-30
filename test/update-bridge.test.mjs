@@ -103,3 +103,12 @@ test("cloud reactions need a fresh date of their own", () => {
   const updates = [reaction(18, STALE), reaction(19, "invalid", "message_reaction_count"), reaction(20, NOW)];
   assert.deepEqual(setup().cloud(1000, updates), [reaction(1000, NOW)]);
 });
+
+test("local and cloud never issue the same ID or skip each other's updates", () => {
+  const { cloud, cloudOffset, local, localOffset } = setup({ seed: "123:5:999" });
+  assert.deepEqual(ids(cloud(1000, [message(10)])), [1000]);
+  assert.equal(localOffset(1001), "6", "offset после cloud не подтверждает невыданный local update");
+  assert.deepEqual(local(6, [message(6), message(7)]).ids, [1001, 1002]);
+  assert.equal(cloudOffset(1003), "11");
+  assert.deepEqual(ids(cloud(1003, [message(11)])), [1003]);
+});

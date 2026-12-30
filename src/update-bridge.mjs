@@ -181,10 +181,11 @@ export class UpdateBridge {
     const result = freshUpdates
       .filter((update) => update.update_id > native)
       .map((update) => ({ ...update, update_id: virtual + (update.update_id - native) }));
-    this.#cloud.set(botId, {
-      native: Math.max(native, updates.at(-1).update_id),
-      virtual: result.at(-1)?.update_id ?? virtual,
-    });
+    const last = result.at(-1)?.update_id ?? virtual;
+    this.#cloud.set(botId, { native: Math.max(native, updates.at(-1).update_id), virtual: last });
+    // Иначе local выдал бы те же ID или счёл свои updates уже подтверждёнными.
+    const local = this.#local.get(botId);
+    if (local) local.virtual = Math.max(local.virtual, last);
     this.#unconfirmedCloud.set(botId, result);
     return result;
   }
