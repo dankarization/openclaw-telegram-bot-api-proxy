@@ -147,6 +147,17 @@ test("service events get no text while unreadable content gets a note", async (t
   }
 });
 
+test("a poll without a timeout stays a short poll", async (t) => {
+  const local = queue([]);
+  const harness = await startHarness(t, {
+    captureBodies: true,
+    local: (request) => (request.method === "getUpdates" ? local.answer(request) : healthyGetMe(request)),
+    cloud: () => json(500, { ok: false }),
+  });
+  await rawBotApiRequest(harness.proxyRoot, "300005:short-poll-secret-1234567890", "getUpdates", { offset: 1 });
+  assert.deepEqual(local.requests, [{ offset: 1 }]);
+});
+
 const topicCalls = [supergroup.id, privateChat.id].flatMap((chatId) => [
   ["createForumTopic", { chat_id: chatId, name: "Новая 🚀", icon_color: 7322096 }, { message_thread_id: 77, name: "Новая 🚀" }],
   ["editForumTopic", { chat_id: chatId, message_thread_id: 77, name: "Имя", icon_custom_emoji_id: "" }, true],

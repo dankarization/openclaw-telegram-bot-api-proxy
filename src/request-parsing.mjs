@@ -280,14 +280,15 @@ export function applyGetUpdatesTimeoutCap(req, method, body, timeoutCapSeconds) 
     return { req, body, capped: false, timeout: null };
   }
   const currentTimeout = requestTimeoutValue(req, body);
-  if (currentTimeout != null && currentTimeout <= timeoutCapSeconds) {
+  // Без timeout Telegram отвечает сразу, поэтому добавлять его нельзя.
+  if (currentTimeout == null || currentTimeout <= timeoutCapSeconds) {
     return { req, body, capped: false, timeout: currentTimeout };
   }
   const updated = bodyWithTimeout(req, body, timeoutCapSeconds);
   return {
     req: requestWithUrl(req, updated.reqUrl),
     body: updated.body,
-    capped: currentTimeout !== timeoutCapSeconds,
+    capped: true,
     timeout: timeoutCapSeconds,
   };
 }
