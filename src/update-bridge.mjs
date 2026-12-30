@@ -51,6 +51,8 @@ class LegacyUpdateBridge {
   #localUpdateStateByBotId = new Map();
   // The mapping high-water tracks issued IDs. Only the consumer can acknowledge them.
   #confirmedLocalFloorByBotId = new Map();
+  // Последняя пачка из cloud с виртуальными ID, пока клиент её не подтвердил.
+  #unconfirmedCloudUpdates = new Map();
   #observedInboundUpdateShapes = new Set();
   #seededLocalUpdateStateCount;
 
@@ -211,6 +213,18 @@ class LegacyUpdateBridge {
       translated: true,
       blocked: false,
     };
+  }
+
+  // Cloud cursor сдвигается сразу после ответа, поэтому потерянный ответ повторяем сами.
+  replayCloudUpdates(req, token, body) {
+    const botId = botIdFromToken(token);
+    const offset = requestOffsetValue(req, body) ?? 0;
+    const result = (this.#unconfirmedCloudUpdates.get(botId) ?? []).filter((update) => update.update_id >= offset);
+    if (result.length === 0) {
+      this.#unconfirmedCloudUpdates.delete(botId);
+      return null;
+    }
+    return this.#jsonResponse({ statusCode: 200, headers: {} }, { ok: true, result });
   }
 
   localRequestForGetUpdates(req, method, token, body) {
@@ -380,6 +394,7 @@ class LegacyUpdateBridge {
           filterStaleUpdates: true,
         });
         this.#logger(`method=getUpdates target=cloud action=virtualized-update-id count=${result.length} dropped=${payload.result.length - result.length} cloudFloor=${nextCloudFloor} virtualFloor=${nextVirtualFloor}`);
+        this.#unconfirmedCloudUpdates.set(botId, result);
         return {
           upstream: this.#jsonResponse(upstream, { ...payload, result }),
           dropped: payload.result.length - result.length,
@@ -457,6 +472,7 @@ class LegacyUpdateBridge {
         this.#logger(`method=getUpdates target=cloud action=virtualized-update-id count=${result.length} dropped=${payload.result.length - result.length} cloudFloor=${nextCloudFloor} virtualFloor=${nextVirtualFloor}`);
       }
 
+      this.#unconfirmedCloudUpdates.set(botId, result);
       return {
         upstream: this.#jsonResponse(upstream, { ...payload, result }),
         dropped: payload.result.length - result.length,

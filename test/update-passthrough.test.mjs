@@ -147,6 +147,36 @@ test("service events get no text while unreadable content gets a note", async (t
   }
 });
 
+test("forum topic events survive the cloud fallback path and a replay", async (t) => {
+  const token = "300004:topics-cloud-secret-1234567890";
+  let localDown = false;
+  const cloud = queue(numbered([message(1, supergroup, { text: "первое" }), ...topicEvents], 10));
+  const harness = await startHarness(t, {
+    captureBodies: true,
+    env: {
+      ENABLE_CLOUD_GETUPDATES_FALLBACK: "1",
+      ENABLE_CLOUD_GETUPDATES_ON_LOCAL_EMPTY: "1",
+      CLOUD_PENDING_FALLBACK_DELAY_MS: "0",
+      LOCAL_GETUPDATES_MAX_ATTEMPTS: "1",
+    },
+    local: (request) => {
+      if (request.method !== "getUpdates") return healthyGetMe(request);
+      return localDown ? json(503, { ok: false }) : json(200, { ok: true, result: [] });
+    },
+    cloud: (request) => (request.method === "getUpdates"
+      ? cloud.answer(request)
+      : json(200, { ok: true, result: { pending_update_count: 1 } })),
+  });
+  const expected = numbered([message(1, supergroup, { text: "первое" }), ...topicEvents], 1000);
+  assert.deepEqual((await poll(harness, token, 1000)).payload.result, expected);
+  localDown = true;
+  assert.deepEqual((await poll(harness, token, 1000)).payload.result, expected, "повтор без подтверждения");
+  assert.deepEqual((await poll(harness, token, 1004)).payload.result, expected.slice(4), "частичное подтверждение");
+  assert.deepEqual((await poll(harness, token, 1000 + expected.length)).payload.result, []);
+  assert.equal(cloud.requests.at(-1).offset, 10 + expected.length);
+  for (const body of cloud.requests) assert.deepEqual(body.allowed_updates, ALLOWED_UPDATES);
+});
+
 test("a poll without a timeout stays a short poll", async (t) => {
   const local = queue([]);
   const harness = await startHarness(t, {

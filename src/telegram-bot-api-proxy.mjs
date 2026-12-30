@@ -627,6 +627,14 @@ function writeGetFileFallbackBlocked(res, policy, localStatus) {
 async function handleBuffered(req, res, method, token, startedAt, options = {}) {
   const signal = options.signal;
   const body = options.body ?? await readRequestBody(req);
+  if (method === "getUpdates") {
+    const replay = updateBridge.replayCloudUpdates(req, token, body);
+    if (replay) {
+      writeBufferedResponse(res, replay);
+      log(`method=getUpdates target=cloud action=replay-unconfirmed ms=${Date.now() - startedAt}`);
+      return;
+    }
+  }
   const pathname = new URL(req.url || "/", "http://proxy.local").pathname;
   const baseCloudFallback = cloudFallbackPolicy(method, token, pathname, req);
   const cloudFallback = method === "getFile" && baseCloudFallback.allowed
