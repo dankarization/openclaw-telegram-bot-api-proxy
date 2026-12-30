@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { writeSync } from "node:fs";
 import http from "node:http";
 import { URL } from "node:url";
 
@@ -258,14 +259,21 @@ function sanitizeLogMessage(message) {
     .replace(/\b(\d{5,}):[A-Za-z0-9_-]{20,}\b/gu, "$1:<hidden-token>");
 }
 
-// Пишем обычный operational log в stdout; systemd складывает его в файл.
-function log(message) {
-  process.stdout.write(`${new Date().toISOString()} ${sanitizeLogMessage(message)}\n`);
+// Полный диск или закрытый поток журнала не должен останавливать proxy.
+function writeLog(fd, message) {
+  try {
+    writeSync(fd, `${new Date().toISOString()} ${sanitizeLogMessage(message)}\n`);
+  } catch {
+    // Строка журнала теряется, следующая запись попробует снова.
+  }
 }
 
-// Ошибки идут в stderr, но systemd unit направляет stderr в тот же proxy log.
+function log(message) {
+  writeLog(1, message);
+}
+
 function logError(message) {
-  process.stderr.write(`${new Date().toISOString()} ${sanitizeLogMessage(message)}\n`);
+  writeLog(2, message);
 }
 
 // Подтверждаем local Bot API, что старые update_id можно пропустить, иначе он будет возвращать их снова.

@@ -41,3 +41,14 @@ test("a cancelled download does not mark local as down", async (t) => {
   assert.equal((await rawBotApiRequest(harness.proxyRoot, TOKEN, "getMe", {})).status, 200);
   assert.doesNotMatch(harness.output.value, /local=down/u);
 });
+
+test("a broken log output does not stop the proxy", async (t) => {
+  const harness = await startHarness(t, { local: healthyGetMe, cloud: () => json(500, { ok: false }) });
+  harness.child.stdout.destroy();
+  harness.child.stderr.destroy();
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    assert.equal((await rawBotApiRequest(harness.proxyRoot, TOKEN, "getMe", {})).status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(harness.child.exitCode, null);
+});
