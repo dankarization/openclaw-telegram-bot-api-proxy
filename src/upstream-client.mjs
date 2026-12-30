@@ -5,6 +5,8 @@ import { URL } from "node:url";
 import { copyHeaders } from "./request-parsing.mjs";
 import { runtimeHooks } from "./runtime-hooks.mjs";
 
+// Тело читает сам proxy, поэтому сжатие просим отключить: fetch распаковал бы его,
+// но оставил заголовок content-encoding.
 function targetUrl(root, reqUrl) {
   return new URL(`${root}${reqUrl}`);
 }
@@ -65,7 +67,7 @@ export function createUpstreamClient(options = {}) {
       const signal = requestOptions.signal
         ? AbortSignal.any([requestOptions.signal, controller.signal])
         : controller.signal;
-      const headers = copyHeaders(req.headers);
+      const headers = { ...copyHeaders(req.headers), "accept-encoding": "identity" };
       if (body.length === 0) delete headers["content-length"];
       else headers["content-length"] = String(body.length);
       const traceContext = {
@@ -123,7 +125,7 @@ export function createUpstreamClient(options = {}) {
 
       Promise.resolve(hooks.fault("before-upstream-request", traceContext)).then(() => {
         if (requestOptions.signal?.aborted) throw requestOptions.signal.reason;
-        const headers = copyHeaders(req.headers);
+        const headers = { ...copyHeaders(req.headers), "accept-encoding": "identity" };
         if (body.length === 0) delete headers["content-length"];
         else headers["content-length"] = String(body.length);
         upstreamReq = client.request({
