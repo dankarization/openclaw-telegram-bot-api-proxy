@@ -1,130 +1,34 @@
-import {
-  canonicalMethodName,
-  isMultipartUploadRequest,
-} from "./request-parsing.mjs";
+import { isMultipartUploadRequest } from "./request-parsing.mjs";
 
-// Служебные методы local/cloud Bot API, которые не отправляют пользовательский контент.
-const localAdminMethods = new Set([
-  "getMe",
-  "getUpdates",
-  "getWebhookInfo",
-  "deleteWebhook",
-]);
-
-// Методы, которые можно повторить через cloud без тяжёлого файлового тела.
-const safeCloudFallbackMethods = new Set([
-  ...localAdminMethods,
-  "getFile",
-  "editMessageText",
-  "editMessageCaption",
-  "editMessageReplyMarkup",
-  "deleteMessage",
-  "setMessageReaction",
-  "deleteMessageReaction",
-  "deleteAllMessageReactions",
-  "answerCallbackQuery",
-  "sendChatAction",
-  "setMyCommands",
-  "deleteMyCommands",
-  "setMyDescription",
-  "setMyShortDescription",
-  "setMyName",
-  "setChatMenuButton",
-]);
+// Эти методы повторяются через cloud и после ответа local 5xx.
+const safeAfterServerError = new Set([
+  "getMe", "getUpdates", "getWebhookInfo", "deleteWebhook", "getFile",
+  "editMessageText", "editMessageCaption", "editMessageReplyMarkup", "deleteMessage",
+  "setMessageReaction", "deleteMessageReaction", "deleteAllMessageReactions",
+  "answerCallbackQuery", "sendChatAction",
+  "setMyCommands", "deleteMyCommands", "setMyDescription", "setMyShortDescription", "setMyName", "setChatMenuButton",
+].map((method) => method.toLowerCase()));
 
 // Повтор этих методов ничего не дублирует, даже если local успел выполнить запрос.
 const repeatableMethod = /^(get|set|edit|delete|answer|pin|unpin)|^sendChatAction$|Draft$/iu;
 
-// Методы владения token/webhook всегда остаются на local upstream.
-const localOnlyMethods = new Set([
-  "close",
-  "logOut",
-  "logout",
-  "setWebhook",
-]);
+// Эти методы меняют владельца токена или webhook.
+const localOnlyMethods = new Set(["close", "logOut", "setWebhook"]);
 
-export class FallbackPolicy {
-  #cloudFallbackEnabled;
-  #cloudGetUpdatesFallbackEnabled;
-  #fileRouter;
-
-  constructor({
-    cloudFallbackEnabled,
-    cloudGetUpdatesFallbackEnabled,
-    fileRouter,
-  }) {
-    if (
-      !fileRouter
-      || typeof fileRouter.cloudFileFallbackDecision !== "function"
-    ) {
-      throw new TypeError("fileRouter.cloudFileFallbackDecision is required");
-    }
-    this.#cloudFallbackEnabled = cloudFallbackEnabled;
-    this.#cloudGetUpdatesFallbackEnabled = cloudGetUpdatesFallbackEnabled;
-    this.#fileRouter = fileRouter;
-  }
-
-  isSafeMethodForStatusFallback(method) {
-    return safeCloudFallbackMethods.has(canonicalMethodName(method));
-  }
-
-  isRepeatable(method) {
-    return repeatableMethod.test(method);
-  }
-
-  shouldRetryCloudAfterLocalStatus(method, statusCode) {
-    const canonicalMethod = canonicalMethodName(method);
-    if (
-      (statusCode === 401 || statusCode === 404)
-      && canonicalMethod !== "getUpdates"
-    ) {
-      return true;
-    }
-    if (canonicalMethod === "getFile" && statusCode === 400) return true;
-    return false;
-  }
-
-  cloudFallbackPolicy(method, token, pathname = "", req = null) {
-    const canonicalMethod = canonicalMethodName(method);
-    if (!this.#cloudFallbackEnabled) {
-      return { allowed: false, reason: "fallback-disabled" };
-    }
-    if (
-      canonicalMethod === "getUpdates"
-      && !this.#cloudGetUpdatesFallbackEnabled
-    ) {
-      return {
-        allowed: false,
-        reason: "cloud-getupdates-fallback-disabled",
-      };
-    }
-    if (localOnlyMethods.has(canonicalMethod)) {
-      return { allowed: false, reason: "local-only-method" };
-    }
-    if (req && isMultipartUploadRequest(req)) {
-      return { allowed: false, reason: "multipart-upload-local-only" };
-    }
-
-    if (canonicalMethod !== "file") {
-      if (safeCloudFallbackMethods.has(canonicalMethod)) {
-        return { allowed: true, reason: "safe-method" };
-      }
-      return { allowed: true, reason: "default-non-file-method" };
-    }
-
-    return this.#fileRouter.cloudFileFallbackDecision(token, pathname);
-  }
-
-  canUseCloudFallback(method, token, pathname = "", req = null) {
-    return this.cloudFallbackPolicy(
-      method,
-      token,
-      pathname,
-      req,
-    ).allowed;
-  }
+export function isRepeatable(method) {
+  return repeatableMethod.test(method);
 }
 
-export function createFallbackPolicy(options) {
-  return new FallbackPolicy(options);
+export function retryInCloudAfterStatus(method, statusCode) {
+  return statusCode === 401 || statusCode === 404
+    || (statusCode >= 500 && safeAfterServerError.has(method.toLowerCase()));
+}
+
+export function cloudPolicy(method, req, { cloudFallback, cloudPollFallback }) {
+  const deny = (reason) => ({ allowed: false, reason });
+  if (!cloudFallback) return deny("fallback-disabled");
+  if (method === "getUpdates" && !cloudPollFallback) return deny("cloud-getupdates-fallback-disabled");
+  if (localOnlyMethods.has(method)) return deny("local-only-method");
+  if (isMultipartUploadRequest(req)) return deny("multipart-upload-local-only");
+  return { allowed: true, reason: "allowed" };
 }

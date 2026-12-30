@@ -4,7 +4,7 @@ import http from "node:http";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
 
-import { disconnect, healthyGetMe, json, rawBotApiRequest, startHarness } from "./harness.mjs";
+import { disconnect, healthyGetMe, json, rawBotApiRequest, runProxyToExit, startHarness } from "./harness.mjs";
 
 const TOKEN = "400001:transport-secret-1234567890";
 
@@ -51,4 +51,23 @@ test("a broken log output does not stop the proxy", async (t) => {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   assert.equal(harness.child.exitCode, null);
+});
+
+test("a mistyped setting stops the start instead of changing behaviour", async () => {
+  for (const [name, value] of [["UPSTREAM_TIMEOUT_MS", "130s"], ["PORT", "0"], ["LOCAL_API_ROOT", "127.0.0.1:8081"]]) {
+    const { code, output } = await runProxyToExit({ [name]: value });
+    assert.notEqual(code, 0, name);
+    assert.match(output, new RegExp(`Invalid ${name}`, "u"));
+  }
+});
+
+test("ordinary calls share health evidence instead of probing one by one", async (t) => {
+  const harness = await startHarness(t, {
+    env: { LOCAL_HEALTH_TTL_MS: "60000" },
+    local: (request) => healthyGetMe(request) || json(200, { ok: true, result: true }),
+    cloud: () => json(500, { ok: false }),
+  });
+  await Promise.all(Array.from({ length: 5 }, () => rawBotApiRequest(harness.proxyRoot, TOKEN, "sendMessage", {})));
+  await rawBotApiRequest(harness.proxyRoot, TOKEN, "sendMessage", {});
+  assert.equal(harness.local.requests.filter((request) => request.method === "getMe").length, 1);
 });

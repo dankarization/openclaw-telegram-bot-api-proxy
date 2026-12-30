@@ -2,12 +2,6 @@
   "postJsonGetUpdates": {
     "localRequests": [
       {
-        "body": "",
-        "botId": "666666",
-        "method": "getMe",
-        "offset": null
-      },
-      {
         "body": "{\"offset\":41,\"timeout\":0,\"allowed_updates\":[\"message\"]}",
         "botId": "666666",
         "method": "getUpdates",

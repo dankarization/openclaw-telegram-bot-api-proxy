@@ -134,7 +134,7 @@ export async function waitForOutput(output, expected) {
   }
 }
 
-export async function runProxyWithInvalidSeed(seed) {
+export async function runProxyToExit(env) {
   const port = await reservePort();
   const output = { value: "" };
   const child = spawn(process.execPath, [fileURLToPath(PROXY_ENTRYPOINT)], {
@@ -142,7 +142,7 @@ export async function runProxyWithInvalidSeed(seed) {
       ...process.env,
       LISTEN_HOST: "127.0.0.1",
       PORT: String(port),
-      LOCAL_UPDATE_STATE_SEED: seed,
+      ...env,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

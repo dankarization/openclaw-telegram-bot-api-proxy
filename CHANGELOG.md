@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- Service events such as `forum_topic_edited` reach OpenClaw without invented
+  text; only user content that OpenClaw cannot show gets a note.
+- A send that local may already have executed is no longer repeated in cloud.
+- Unconfirmed cloud updates are replayed, a poll without `timeout` stays short,
+  compressed answers stay readable and a broken log output does not stop the
+  proxy.
+- One HTTP transport, one settings module, no test hooks in production code.
+  Any local answer refreshes the health state, and polls, `getFile` and uploads
+  skip the health probe.
+- An invalid number or API root in the environment now stops the start.
+
 ## 1.0.1 — 2026-08-15
 
 - Heavy, local-only and unknown `getFile` requests use a shared two-hour cold

@@ -125,8 +125,9 @@ journalctl --user -u openclaw-telegram-api-proxy.service -n 100 --no-pager
 | `action=dropped-local-update` | Старый local update удалён из downstream ответа |
 | `action=ack-dropped` | Local queue подтверждена до безопасного offset |
 | `translatedOffset=yes` | Virtual client offset переведён в native local offset |
-| `translatedLocal=yes` | Local native ID переведён в virtual ID |
-| `action=virtualized-update-id` | Cloud ID переведён в virtual ID |
+| `fallbackReason=may-be-executed` | Local мог выполнить запрос, повтор через cloud создал бы дубль |
+| `action=replay-unconfirmed` | Клиент повторил offset, пачка из cloud выдана ещё раз |
+| `action=inbound-update-shape` | Впервые встретился тип update или поле сообщения |
 | `activeStreaming*=...` | Текущие download/upload/passthrough streams |
 
 Bot token в логах должен иметь вид `<hidden-token>`. Полный token, message text
@@ -188,7 +189,7 @@ LOCAL_UPDATE_STATE_SEED=botId:localFloor:virtualFloor[,botId:localFloor:virtualF
 3. Убедитесь, что `virtualFloor` не ниже этого high-water. Один ACK cursor может
    отставать после handler timeout и для проверки недостаточен.
 4. После запуска проверьте startup marker `localUpdateStateSeeds=<count>` и
-   первые `translatedOffset`/`translatedLocal` строки.
+   первые строки `translatedOffset=yes`.
 
 Ошибочный seed может создать повторный event ID, который durable ingress тихо
 дедуплицирует до session routing. Proxy проверяет синтаксис и диапазон чисел,

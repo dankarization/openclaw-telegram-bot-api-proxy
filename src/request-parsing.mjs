@@ -1,325 +1,119 @@
-import { URL } from "node:url";
-
-const CANONICAL_METHOD_BY_LOWERCASE = new Map([
-  "getMe",
-  "getUpdates",
-  "getWebhookInfo",
-  "deleteWebhook",
-  "getFile",
-  "sendMessage",
-  "editMessageText",
-  "editMessageCaption",
-  "editMessageReplyMarkup",
-  "deleteMessage",
-  "setMessageReaction",
-  "deleteMessageReaction",
-  "deleteAllMessageReactions",
-  "answerCallbackQuery",
-  "sendChatAction",
-  "setMyCommands",
-  "deleteMyCommands",
-  "setMyDescription",
-  "setMyShortDescription",
-  "setMyName",
-  "setChatMenuButton",
-  "close",
-  "logOut",
-  "setWebhook",
-].map((method) => [method.toLowerCase(), method]));
+// Имена методов, от которых зависит маршрут; local API принимает их в любом регистре.
+const ROUTED_METHODS = new Map(
+  ["getUpdates", "getFile", "close", "logOut", "setWebhook"].map((method) => [method.toLowerCase(), method]),
+);
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection", "host", "keep-alive", "proxy-authenticate", "proxy-authorization",
+  "te", "trailer", "transfer-encoding", "upgrade",
+]);
 
 export function canonicalMethodName(method) {
-  const raw = String(method || "");
-  return CANONICAL_METHOD_BY_LOWERCASE.get(raw.toLowerCase()) || raw;
+  return ROUTED_METHODS.get(method.toLowerCase()) ?? method;
 }
 
-// tdlib percent-decodes the HTTP path before splitting token and Bot API method.
-// Parse both values from that one upstream-equivalent representation so encoded
-// aliases cannot create a second coordinator lane or bypass method policy.
-export function telegramRouteFromPath(pathname) {
-  let decodedPathname;
+export function botIdFromToken(token) {
+  return token.split(":", 1)[0];
+}
+
+// Local API раскодирует путь до разбора, поэтому делаем так же: иначе закодированный
+// метод обошёл бы правила proxy.
+export function parseRoute(reqUrl) {
+  const rawPath = reqUrl.split("?", 1)[0];
+  let path;
   try {
-    decodedPathname = decodeURIComponent(String(pathname || ""));
+    path = decodeURIComponent(rawPath);
   } catch {
-    return {
-      decodedPathname: null,
-      missingPathMethod: false,
-      method: "unknown",
-      token: "",
-      unsupportedTestDc: false,
-      validEncoding: false,
-    };
+    return { method: "unknown", token: "", error: "Malformed percent-encoding in Telegram Bot API path" };
   }
-
-  const tokenMatch = decodedPathname.match(/^\/(?:file\/)?bot([^/]+)/u);
-  const botRouteMatch = decodedPathname.match(/^\/bot[^/]+(?:\/(.*))?$/u);
-  let methodSegment = botRouteMatch?.[1] || "";
-  let unsupportedTestDc = false;
-  if (methodSegment.startsWith("test/")) {
-    unsupportedTestDc = true;
-    methodSegment = methodSegment.slice("test/".length);
+  const file = path.match(/^\/file\/bot([^/]+)(?:\/(.*))?$/su);
+  if (file) return { method: "file", token: file[1], filePath: file[2] ?? "" };
+  const [, token = "", rest = ""] = path.match(/^\/bot([^/]+)(?:\/(.*))?$/su) ?? [];
+  if (!token) return { method: "unknown", token };
+  if (rest.startsWith("test/")) {
+    return { method: "unknown", token, error: "Telegram Bot API test-DC routes are not supported by this proxy" };
   }
-  const methodMatch = methodSegment.match(/^([^/?#]+)/u);
-  const isFileRoute = decodedPathname.startsWith("/file/bot");
-  const missingPathMethod = Boolean(
-    tokenMatch
-    && !isFileRoute
-    && !methodMatch,
-  );
-  return {
-    decodedPathname,
-    missingPathMethod,
-    method: methodMatch
-      ? canonicalMethodName(methodMatch[1] || "unknown")
-      : isFileRoute
-        ? "file"
-        : "unknown",
-    token: tokenMatch ? tokenMatch[1] : "",
-    unsupportedTestDc,
-    validEncoding: true,
-  };
+  const method = rest.match(/^[^/?#]+/u)?.[0];
+  if (!method) return { method: "unknown", token, error: "Telegram Bot API method must be present in the request path" };
+  return { method: canonicalMethodName(method), token };
 }
 
-// Достаём bot token из Telegram API path вида /bot<TOKEN>/... или /file/bot<TOKEN>/....
-export function tokenFromPath(pathname) {
-  return telegramRouteFromPath(pathname).token;
-}
-
-// Нормализуем имя Telegram API метода одинаково для buffered и streaming путей.
-export function methodFromPath(pathname) {
-  return telegramRouteFromPath(pathname).method;
-}
-
-// Вытаскиваем file_path из /file/bot<TOKEN>/<file_path>.
-export function filePathFromPathname(pathname) {
-  const match = pathname.match(/^\/file\/bot[^/]+\/(.+)$/u);
-  if (!match) return "";
-  try {
-    return decodeURIComponent(match[1]);
-  } catch {
-    return match[1];
-  }
-}
-
-export function contentType(req) {
-  return String(req?.headers?.["content-type"] || "").toLowerCase();
+function contentType(req) {
+  return String(req.headers["content-type"] ?? "").toLowerCase();
 }
 
 export function isMultipartUploadRequest(req) {
   return contentType(req).includes("multipart/form-data");
 }
 
-// Сохраняет permissive parseInt-семантику legacy request path.
-export function numericOffset(value) {
-  const parsed = Number.parseInt(String(value ?? ""), 10);
-  return Number.isFinite(parsed) ? parsed : null;
+export function parseInteger(value) {
+  const parsed = Number.parseInt(value, 10);
+  return Number.isNaN(parsed) ? null : parsed;
 }
 
-// Строгая проверка нужна там, где offset становится durable/operator state.
 export function exactSafeNonNegativeInteger(value) {
-  const raw = String(value ?? "");
-  if (!/^(0|[1-9]\d*)$/u.test(raw)) return null;
-  const parsed = Number(raw);
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  const parsed = /^(0|[1-9]\d*)$/u.test(String(value)) ? Number(value) : NaN;
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
-export function requestOffsetValue(req, body) {
-  const url = new URL(req.url || "/", "http://proxy.local");
-  const queryOffset = numericOffset(url.searchParams.get("offset"));
-  if (queryOffset != null) return queryOffset;
-
-  if (!body?.length) return null;
-  const type = String(req.headers["content-type"] || "").toLowerCase();
-  try {
-    if (type.includes("application/json")) {
-      const payload = JSON.parse(body.toString("utf8"));
-      const jsonOffset = numericOffset(payload?.offset);
-      return jsonOffset;
-    }
-    if (type.includes("x-www-form-urlencoded")) {
-      const form = new URLSearchParams(body.toString("utf8"));
-      const formOffset = numericOffset(form.get("offset"));
-      return formOffset;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
-export function requestOffsetFloor(req, body) {
-  const offset = requestOffsetValue(req, body);
-  return offset == null ? null : offset - 1;
-}
-
-export function requestFileId(req, body) {
-  const url = new URL(req.url || "/", "http://proxy.local");
-  const queryFileId = url.searchParams.get("file_id");
-  if (queryFileId) return queryFileId;
-
-  if (!body?.length) return "";
+function parseBody(req, body) {
+  if (body.length === 0) return null;
   const type = contentType(req);
+  if (type.includes("x-www-form-urlencoded")) return new URLSearchParams(body.toString());
+  if (!type.includes("application/json")) return null;
   try {
-    if (type.includes("application/json")) {
-      const payload = JSON.parse(body.toString("utf8"));
-      return typeof payload?.file_id === "string" ? payload.file_id : "";
-    }
-    if (type.includes("x-www-form-urlencoded")) {
-      return new URLSearchParams(body.toString("utf8")).get("file_id") || "";
-    }
-  } catch {
-    return "";
-  }
-  return "";
-}
-
-export function bodyWithOffset(req, body, offset) {
-  const type = String(req.headers["content-type"] || "").toLowerCase();
-  if (body?.length && type.includes("application/json")) {
-    try {
-      const payload = JSON.parse(body.toString("utf8"));
-      return { reqUrl: req.url, body: Buffer.from(JSON.stringify({ ...payload, offset })) };
-    } catch {
-      // Если JSON не разобрался, переносим offset в query string.
-    }
-  }
-  if (body?.length && type.includes("x-www-form-urlencoded")) {
-    const form = new URLSearchParams(body.toString("utf8"));
-    form.set("offset", String(offset));
-    return { reqUrl: req.url, body: Buffer.from(form.toString()) };
-  }
-
-  const url = new URL(req.url || "/", "http://proxy.local");
-  url.searchParams.set("offset", String(offset));
-  return { reqUrl: `${url.pathname}${url.search}`, body };
-}
-
-export function bodyWithTimeout(req, body, timeoutValue) {
-  const type = String(req.headers["content-type"] || "").toLowerCase();
-  if (body?.length && type.includes("application/json")) {
-    try {
-      const payload = JSON.parse(body.toString("utf8"));
-      return {
-        reqUrl: req.url,
-        body: Buffer.from(JSON.stringify({ ...payload, timeout: timeoutValue })),
-      };
-    } catch {
-      // Если JSON не разобрался, переносим timeout в query string.
-    }
-  }
-  if (body?.length && type.includes("x-www-form-urlencoded")) {
-    const form = new URLSearchParams(body.toString("utf8"));
-    form.set("timeout", String(timeoutValue));
-    return { reqUrl: req.url, body: Buffer.from(form.toString()) };
-  }
-
-  const url = new URL(req.url || "/", "http://proxy.local");
-  url.searchParams.set("timeout", String(timeoutValue));
-  return { reqUrl: `${url.pathname}${url.search}`, body };
-}
-
-// Для служебного ack local getUpdates вызывающий код передаёт timeout=0.
-export function bodyWithOffsetAndTimeout(req, body, offset, timeoutValue) {
-  const type = String(req.headers["content-type"] || "").toLowerCase();
-  if (body?.length && type.includes("application/json")) {
-    try {
-      const payload = JSON.parse(body.toString("utf8"));
-      return {
-        reqUrl: req.url,
-        body: Buffer.from(JSON.stringify({ ...payload, offset, timeout: timeoutValue })),
-      };
-    } catch {
-      // Если JSON не разобрался, переносим offset и timeout в query string.
-    }
-  }
-  if (body?.length && type.includes("x-www-form-urlencoded")) {
-    const form = new URLSearchParams(body.toString("utf8"));
-    form.set("offset", String(offset));
-    form.set("timeout", String(timeoutValue));
-    return { reqUrl: req.url, body: Buffer.from(form.toString()) };
-  }
-
-  const url = new URL(req.url || "/", "http://proxy.local");
-  url.searchParams.set("offset", String(offset));
-  url.searchParams.set("timeout", String(timeoutValue));
-  return { reqUrl: `${url.pathname}${url.search}`, body };
-}
-
-export function requestTimeoutValue(req, body) {
-  const url = new URL(req.url || "/", "http://proxy.local");
-  const queryTimeout = numericOffset(url.searchParams.get("timeout"));
-  if (queryTimeout != null) return queryTimeout;
-
-  if (!body?.length) return null;
-  const type = String(req.headers["content-type"] || "").toLowerCase();
-  try {
-    if (type.includes("application/json")) {
-      const payload = JSON.parse(body.toString("utf8"));
-      return numericOffset(payload?.timeout);
-    }
-    if (type.includes("x-www-form-urlencoded")) {
-      const form = new URLSearchParams(body.toString("utf8"));
-      return numericOffset(form.get("timeout"));
-    }
+    const payload = JSON.parse(body);
+    return payload && typeof payload === "object" ? payload : null;
   } catch {
     return null;
   }
-  return null;
 }
 
-export function requestWithUrl(req, reqUrl) {
-  if (reqUrl === req.url) return req;
-  return {
-    method: req.method,
-    headers: req.headers,
-    url: reqUrl,
-  };
+function parseUrl(req) {
+  return new URL(req.url, "http://proxy.local");
 }
 
-export function applyGetUpdatesTimeoutCap(req, method, body, timeoutCapSeconds) {
-  if (canonicalMethodName(method) !== "getUpdates") {
-    return { req, body, capped: false, timeout: null };
+// Значение из query важнее значения из тела.
+export function requestParam(req, body, name) {
+  const fromQuery = parseUrl(req).searchParams.get(name);
+  if (fromQuery) return fromQuery;
+  const params = parseBody(req, body);
+  return params instanceof URLSearchParams ? params.get(name) : params?.[name];
+}
+
+export function withParams(req, body, changes) {
+  const url = parseUrl(req);
+  const params = parseBody(req, body);
+  let newBody = body;
+  if (params instanceof URLSearchParams) {
+    for (const [name, value] of Object.entries(changes)) params.set(name, value);
+    newBody = Buffer.from(params.toString());
+  } else if (params) {
+    newBody = Buffer.from(JSON.stringify({ ...params, ...changes }));
   }
-  const currentTimeout = requestTimeoutValue(req, body);
+  let reqUrl = req.url;
+  for (const [name, value] of Object.entries(changes)) {
+    if (params && !url.searchParams.has(name)) continue;
+    url.searchParams.set(name, value);
+    reqUrl = url.pathname + url.search;
+  }
+  return { req: { method: req.method, headers: req.headers, url: reqUrl }, body: newBody };
+}
+
+export function capPollTimeout(req, body, maxSeconds) {
   // Без timeout Telegram отвечает сразу, поэтому добавлять его нельзя.
-  if (currentTimeout == null || currentTimeout <= timeoutCapSeconds) {
-    return { req, body, capped: false, timeout: currentTimeout };
-  }
-  const updated = bodyWithTimeout(req, body, timeoutCapSeconds);
-  return {
-    req: requestWithUrl(req, updated.reqUrl),
-    body: updated.body,
-    capped: true,
-    timeout: timeoutCapSeconds,
-  };
+  const timeout = parseInteger(requestParam(req, body, "timeout"));
+  return timeout > maxSeconds ? withParams(req, body, { timeout: maxSeconds }) : { req, body };
 }
 
 export function copyHeaders(headers) {
-  const output = {};
-  for (const [key, value] of Object.entries(headers)) {
-    const lower = key.toLowerCase();
-    if (["connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailer", "transfer-encoding", "upgrade", "host"].includes(lower)) {
-      continue;
-    }
-    output[key] = value;
-  }
-  return output;
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !HOP_BY_HOP_HEADERS.has(name.toLowerCase())));
 }
 
-export function canBufferRequest(req, bufferLimitBytes) {
-  const pathname = new URL(req.url || "/", "http://proxy.local").pathname;
-  if (pathname.startsWith("/file/")) return false;
+export function canBufferRequest(req, method, bufferLimitBytes) {
   const type = contentType(req);
-  if (type.includes("multipart/form-data")) return false;
-  const lengthHeader = req.headers["content-length"];
-  if (lengthHeader) {
-    const length = Number.parseInt(String(lengthHeader), 10);
-    return Number.isFinite(length) && length <= bufferLimitBytes;
-  }
-  return req.method === "GET" || req.method === "HEAD" || !type || type.includes("json") || type.includes("x-www-form-urlencoded");
-}
-
-export function streamingKind(req, method) {
-  if (isMultipartUploadRequest(req)) return "upload";
-  if (method === "file" || req.method === "GET" || req.method === "HEAD") return "download";
-  return "passthrough";
+  if (method === "file" || type.includes("multipart/form-data")) return false;
+  const length = req.headers["content-length"];
+  if (length) return Number.parseInt(length, 10) <= bufferLimitBytes;
+  return req.method === "GET" || req.method === "HEAD" || !type
+    || type.includes("json") || type.includes("x-www-form-urlencoded");
 }

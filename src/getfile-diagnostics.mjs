@@ -45,8 +45,7 @@ function responseFields(upstream) {
     const payload = JSON.parse(upstream.body.toString("utf8"));
     const errorCode = Number.isSafeInteger(payload?.error_code) ? payload.error_code : "none";
     const description = typeof payload?.description === "string" ? payload.description : "";
-    // Never print arbitrary upstream text: even error descriptions may echo a
-    // credential, file_id or path. Log only fixed categories and numeric fields.
+    // Текст ошибки может повторять токен, file_id или путь, поэтому пишем только категорию и числа.
     const category = descriptions.find(([pattern]) => pattern.test(description))?.[1] ?? "unclassified";
     const retryAfter = payload?.parameters?.retry_after;
     const retryAfterSeconds = Number.isSafeInteger(retryAfter) && retryAfter >= 0 ? retryAfter : "none";
