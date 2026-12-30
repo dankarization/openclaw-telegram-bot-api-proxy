@@ -287,3 +287,28 @@ test("another secret with the same bot ID cannot read or drop saved cloud update
   }
   assert.deepEqual((await poll(harness, token, 1000)).payload.result, expected, "пачка владельца на месте");
 });
+
+test("a replay respects the requested limit and keeps the rest", async (t) => {
+  const token = "300012:replay-limit-secret-1234567890";
+  const cloud = queue(numbered(topicEvents, 10));
+  const harness = await startHarness(t, {
+    captureBodies: true,
+    env: {
+      ENABLE_CLOUD_GETUPDATES_FALLBACK: "1",
+      ENABLE_CLOUD_GETUPDATES_ON_LOCAL_EMPTY: "1",
+      CLOUD_PENDING_FALLBACK_DELAY_MS: "0",
+    },
+    local: (request) => (request.method === "getUpdates" ? json(200, { ok: true, result: [] }) : healthyGetMe(request)),
+    cloud: (request) => (request.method === "getUpdates"
+      ? cloud.answer(request)
+      : json(200, { ok: true, result: { pending_update_count: 1 } })),
+  });
+  const expected = numbered(topicEvents, 1000);
+  assert.deepEqual((await poll(harness, token, 1000)).payload.result, expected);
+  const limited = async (offset, limit) => (
+    await rawBotApiRequest(harness.proxyRoot, token, "getUpdates", { offset, limit })
+  ).payload.result;
+  assert.deepEqual(await limited(1000, 2), expected.slice(0, 2));
+  assert.deepEqual(await limited(1002, 3), expected.slice(2, 5));
+  assert.deepEqual(await limited(1005, 100), expected.slice(5));
+});

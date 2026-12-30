@@ -206,6 +206,8 @@ export class UpdateBridge {
     const offset = this.#requestedOffset(req, body) ?? 0;
     const updates = saved.updates.filter((update) => update.update_id >= offset);
     if (updates.length === 0) this.#unconfirmedCloud.delete(botId);
-    return updates;
+    // Telegram этот запрос не увидит, поэтому limit соблюдаем сами; остаток ждёт следующего запроса.
+    const limit = parseInteger(requestParam(req, body, "limit"));
+    return limit > 0 ? updates.slice(0, limit) : updates;
   }
 }
